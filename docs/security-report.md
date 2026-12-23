@@ -2,15 +2,16 @@
 
 ## 范围
 
-评估 KNS 1.0.0 源码、远程执行脚本构造、历史节点只读发现/导入、批量扫描、回调、订阅和本地状态存储，并复核外部 SubConverter 的 HTTPS 限制及加密备份导入中断恢复。本报告不是渗透测试或完整线上审计证明。
+评估 KNS 1.4.0 源码、远程执行脚本构造、共享 sing-box 与独立 Tsubasa Runtime 的发现/接管/生命周期、批量扫描、自动 SNI、回调、订阅和本地状态存储，并复核外部 SubConverter 的 HTTPS 限制及加密备份导入中断恢复。本报告不是渗透测试或完整线上审计证明。
 
 ## 控制措施
 
 - **远程安装授权**：机器远程安装权限默认开启，首次升级时会先备份存储，再一次性启用已有机器；管理员可在机器卡片逐台关闭。权限开启不会自动执行命令，安装任务仍需管理员在管理页主动提交；新探针自动部署是独立设置，默认关闭。危险远程操作要求管理员、明确 `confirm:true` 和幂等键。管理页不要求输入 2FA；服务端仍兼容 API 调用方传入 Komari 2FA。
 - **远程执行完整性**：执行 OneBox 安装脚本前从固定 commit URL 下载并核对 SHA-256；请求 JSON 先落入目标机 root-owned、mode 0600 的受保护临时目录，再由 OneBox schema 校验。
-- **安全卸载**：卸载前必须通过 Agent 读取 OneBox 当前配置引用图；管理页展示仅删除本实例的资源、保留共享引用，以及重载共享服务的影响。状态预览不完整或超过 5 分钟即拒绝提交卸载。
-- **双重结果核对**：一次性 job token 绑定 job/machine/runtime/version；需要 Agent 退出码和 `onebox kns status` 同时吻合。
-- **历史节点导入**：发现只保存协议/监听元数据；管理员点击明确的“纳入管理并加入订阅”按钮后提交，服务端要求在线机器、30 分钟内扫描结果和一次性 HTTPS 回调。导入节点标为外部只读，不能由 KNS 停用、重配或卸载。
+- **安全卸载**：卸载前必须通过 Agent 读取 OneBox 当前配置引用图；共享 sing-box 实例只删除自身资源并保留共享服务，Tsubasa 实例删除其独占的 `onebox-tsubasa` 服务、配置、状态、密钥和端口记录。状态预览不完整或超过 5 分钟即拒绝提交卸载。
+- **双重结果核对**：一次性 job token 绑定 job/machine/runtime/version；按协议固定校验 `sing-box/onebox-main` 或 `tsubasa-tun/onebox-tsubasa`，需要 Agent 退出码、OneBox 回调和远端状态同时吻合。
+- **历史节点与接管**：发现只保存协议、监听和非敏感参数元数据，不返回密码；管理员确认后由 OneBox 核验原配置并通过一次性 HTTPS 回调提交凭据。接管成功后节点归 KNS 管理；只读导入模式仍保留外部只读边界，不能由 KNS 停用、重配或卸载。
+- **Tsubasa 约束**：每机限一个实例，监听端口范围最多连续 64 个端口；OneBox 校验 TUN CIDR、版本、transport/look、服务与防火墙资源，并拒绝 `cloudflare.com` 及其子域名作为 QUIC SNI。
 - **秘密保护**：实例凭据、旧版 OneBox URI、订阅 token 和派生订阅正文快照以明文保存在权限 `0600` 的插件存储中；不再依赖 master key。订阅 token 仍使用随机 256-bit 值和随机 salt + SHA-256 hash 校验；明文 token 仅用于管理员重复查看。`/admin/state` 和审计日志不返回 token 密文或明文；`profile.token.show` 等管理响应设为 `no-store`。回调 token hash 在首个有效回调后删除；同 body digest 重试可幂等返回 204。
 - **路由/输出**：管理路由检查 admin principal；写路由接受同主机 HTTPS Origin、管理员设置的公网 HTTPS Origin，或 HTTPS `Sec-Fetch-Site: same-origin` 元数据（适配反代 Host 改写），不会信任任意转发头；跨站 Origin 仍拒绝。订阅接口可按档案设置是否校验 token；关闭后 URL 即持有访问权。状态 API 和日志不会返回 credential ciphertext 或远端输出全文。订阅响应 `no-store`。
 - **状态文件**：state 与订阅快照临时文件在原子替换前执行 `fsync`；state/订阅快照文件设为 0600，目录 0700；state 保留滚动快照并支持恢复，订阅正文缓存可从 state 重建。master key 仅用于兼容旧密文和口令加密导出。
@@ -32,4 +33,4 @@
 
 ## 验证证据
 
-本地 Node 测试检查管理员策略、回调验证、单令牌轮换/撤销、幂等重试、NAT 映射冲突、口令加密导出往返解密、明文存储、订阅、原子备份和恢复；静态检查 `console` 日志不输出回调或订阅秘密。测试不是第三方审计，真实运行权限与部署路径仍待 AT 报告标记的目标环境验收。
+本地 Node 测试检查管理员策略、Tsubasa 安装/重配置/启停/卸载、自动 SNI 回调、单令牌轮换/撤销、幂等重试、NAT 映射冲突、口令加密导出往返解密、明文存储、订阅、原子备份和恢复；OneBox 适配器另经生命周期/回滚模拟及 Alpine 容器中真实 `tsubasa-tun 310.34` 配置和链接生成检查。静态检查 `console` 日志不输出回调或订阅秘密。测试不是第三方审计，真实运行权限、systemd/OpenRC、TUN/防火墙和 yamabiko 代理流量仍待目标环境验收。

@@ -89,6 +89,211 @@ test("onebox-bridge leftover migration keeps URI format and serves on-demand nat
   }
 });
 
+test("Tsubasa installs through the independent runtime and publishes yamabiko subscriptions", async () => {
+  const storage = fs.mkdtempSync(path.join(os.tmpdir(), "kns-tsubasa-plugin-"));
+  const originalLoad = Module._load;
+  const routes = new Map();
+  const crons = [];
+  let plugin;
+  const machineUuid = "223e4567-e89b-42d3-a456-426614174000";
+  const secondMachineUuid = "323e4567-e89b-42d3-a456-426614174000";
+  let taskResult = null;
+  let execParams = null;
+  const mockServer = {
+    route(method, url, handler) { routes.set(method + " " + url, handler); },
+    cron(expression, handler) { crons.push({ expression, handler }); },
+    async call(method) {
+      if (method === "admin:listClients") return [
+        { uuid: machineUuid, name: "tsubasa-node", ipv4: "8.8.8.8", os: "linux", arch: "amd64" },
+        { uuid: secondMachineUuid, name: "tsubasa-node-2", ipv4: "8.8.8.8", os: "linux", arch: "amd64" },
+      ];
+      if (method === "common:getNodesLatestStatus") return { [machineUuid]: { online: true } };
+      if (method === "admin:exec") { execParams = { command: arguments[1].command }; return { task_id: "task-tsubasa" }; }
+      if (method === "admin:getSpecificTaskResult") return taskResult;
+      throw new Error("unexpected RPC " + method);
+    },
+  };
+  Module._load = function (request, parent, isMain) {
+    if (request === "server") return mockServer;
+    return originalLoad.call(this, request, parent, isMain);
+  };
+  global.__storageDir__ = storage;
+  const target = require.resolve("../kns/index");
+  delete require.cache[target];
+  try {
+    plugin = require(target);
+    plugin.load();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    const admin = { context: { principal: { roles: ["admin"], username: "tester" } }, headers: { host: "monitor.example" } };
+    const post = async (payload) => {
+      const res = response();
+      await routes.get("POST /api/kns/admin/action")({ ...admin, headers: { host: "monitor.example", origin: "https://monitor.example", "content-type": "application/json" }, body: JSON.stringify(payload) }, res);
+      return res;
+    };
+    const setupRes = await post({ action: "setup.complete", publicBaseUrl: "https://monitor.example", defaultNode: { protocol: "vless", listenPort: 443, listenAddress: "::" }, autoProvisionNewProbes: false });
+    assert.equal(setupRes.statusCode, 200, setupRes.body);
+
+    const installRes = await post({
+      action: "install.batch", machineUuids: [machineUuid], batchId: "tsubasa-batch-01", protocol: "tsubasa",
+      listenPort: 15300, listenAddress: "::", externalPort: 15300, confirm: true,
+      options: { security: "quic", look: "quic", transport: "auto", sni: "", tunAddr: "10.9.0.1/24", endPort: 15307, tsubasaVersion: "310.34" },
+    });
+    assert.equal(installRes.statusCode, 202, installRes.body);
+    const submitted = JSON.parse(installRes.body);
+    assert.equal(submitted.acceptedCount, 1);
+    assert.match(execParams.command, /kns 'install'/);
+    const encoded = execParams.command.match(/printf %s '([A-Za-z0-9+/=]+)' \| base64 -d/)[1];
+    const request = JSON.parse(Buffer.from(encoded, "base64").toString("utf8"));
+    assert.deepEqual(request.runtime, { engine: "tsubasa-tun", id: "onebox-tsubasa" });
+    assert.equal(request.instance.protocol, "tsubasa");
+    assert.equal(request.instance.options.sni, "");
+    assert.equal(request.instance.options.endPort, 15307);
+
+    const expectedTag = "kns-" + request.instance.id;
+    const resources = [
+      { type: "oneboxInbound", id: expectedTag, owned: true, shared: false, present: true, referenceCount: 1, action: "remove" },
+      { type: "tsubasaState", id: "/etc/onebox/tsubasa.json", owned: true, shared: false, present: true, referenceCount: 1, action: "remove" },
+      { type: "tsubasaConfig", id: "/etc/onebox/tsubasa.toml", owned: true, shared: false, present: true, referenceCount: 1, action: "remove" },
+      { type: "tsubasaService", id: "onebox-tsubasa", owned: true, shared: false, present: true, referenceCount: 1, action: "remove" },
+      { type: "firewallRule", id: "15300-15307/udp", owned: true, shared: false, present: true, referenceCount: 1, action: "close" },
+    ];
+    const report = {
+      schema: 1, jobId: request.jobId, machineUuid, status: "succeeded",
+      runtime: { engine: "tsubasa-tun", id: "onebox-tsubasa" },
+      instances: [{
+        id: request.instance.id, tag: expectedTag, protocol: "tsubasa",
+        listen: { port: 15300, endPort: 15307, transport: "udp" }, tls: { security: "quic", sni: "www.cesnet.cz" },
+        credential: { type: "password", value: "tsubasa-secret" },
+        tsubasa: { port: 15300, endPort: 15307, transport: "auto", look: "quic", sni: "www.cesnet.cz", tunAddr: "10.9.0.1/24", version: "310.34" },
+        resources,
+      }],
+      artifactVersion: "1.9.0",
+    };
+    const reportRes = response();
+    await routes.get("POST /api/kns/report")({ headers: { authorization: "Bearer " + request.report.oneTimeToken, "content-type": "application/json" }, body: JSON.stringify(report) }, reportRes);
+    assert.equal(reportRes.statusCode, 204, reportRes.body);
+    const remoteStatus = {
+      schema: 1, adapterVersion: "1.9.0", operation: "status",
+      runtime: { engine: "tsubasa-tun", id: "onebox-tsubasa" },
+      instance: { id: request.instance.id, machineUuid, protocol: "tsubasa", tag: expectedTag, installed: true, enabled: true, serviceState: "active", healthLevel: "L1", resources, uninstallPreview: { complete: true, serviceImpact: "stop" } },
+    };
+    taskResult = { exit_code: 0, stdout: "KNS_STATUS=" + JSON.stringify(remoteStatus) };
+    await crons.find((item) => item.expression === "@every 15s").handler();
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    const stateRes = response();
+    await routes.get("GET /api/kns/admin/state")({ ...admin, query: {} }, stateRes);
+    const state = JSON.parse(stateRes.body);
+    const installed = state.instances.find((item) => item.id === request.instance.id);
+    assert.ok(installed);
+    assert.equal(state.jobs.find((job) => job.id === request.jobId).state, "succeeded");
+    assert.equal(installed.runtimeId, "onebox-tsubasa");
+    assert.equal(installed.runtimeEngine, "tsubasa-tun");
+    assert.equal(installed.listen.endPort, 15307);
+    assert.equal(installed.options.transport, "auto");
+    assert.equal(installed.options.tunAddr, "10.9.0.1/24");
+    assert.equal(installed.tsubasa.sni, "www.cesnet.cz");
+    assert.equal(state.runtimes.find((runtime) => runtime.id === "onebox-tsubasa").engine, "tsubasa-tun");
+    assert.equal(JSON.stringify(state).includes("tsubasa-secret"), false);
+
+    const overflowNat = await post({
+      action: "install", machineUuid: secondMachineUuid, protocol: "tsubasa", name: "overflow-tsubasa",
+      listenPort: 15300, listenAddress: "::", externalPort: 65530, confirm: true, idempotencyKey: "tsubasa-nat-overflow-1",
+      options: { security: "quic", look: "quic", transport: "udp", sni: "www.example.com", tunAddr: "10.9.0.1/24", endPort: 15307, tsubasaVersion: "310.34" },
+    });
+    assert.equal(overflowNat.statusCode, 400, overflowNat.body);
+    assert.equal(JSON.parse(overflowNat.body).error.code, "invalid_port");
+    const overlappingNat = await post({
+      action: "install", machineUuid: secondMachineUuid, protocol: "tsubasa", name: "overlap-tsubasa",
+      listenPort: 15300, listenAddress: "::", endpointHost: "8.8.8.8", externalPort: 15305, confirm: true, idempotencyKey: "tsubasa-nat-range-1",
+      options: { security: "quic", look: "quic", transport: "udp", sni: "www.example.com", tunAddr: "10.9.0.1/24", endPort: 15307, tsubasaVersion: "310.34" },
+    });
+    assert.equal(overlappingNat.statusCode, 409, overlappingNat.body);
+    assert.equal(JSON.parse(overlappingNat.body).error.code, "nat_mapping_conflict");
+
+    const reconfigureRes = await post({
+      action: "reconfigure", machineUuid, instanceId: request.instance.id, protocol: "tsubasa",
+      listenPort: 15300, listenAddress: "::", confirm: true, idempotencyKey: "tsubasa-reconfigure-01",
+      options: { security: "none", look: "off", transport: "udp", sni: "", tunAddr: "10.9.2.1/24,fd09::1/64", endPort: 15300, tsubasaVersion: "310.34" },
+    });
+    assert.equal(reconfigureRes.statusCode, 202, reconfigureRes.body);
+    const reconfigureRequest = JSON.parse(Buffer.from(execParams.command.match(/printf %s '([A-Za-z0-9+/=]+)' \| base64 -d/)[1], "base64").toString("utf8"));
+    assert.deepEqual(reconfigureRequest.runtime, { engine: "tsubasa-tun", id: "onebox-tsubasa" });
+    assert.equal(reconfigureRequest.instance.options.look, "off");
+    const reconfiguredReport = {
+      schema: 1, jobId: reconfigureRequest.jobId, machineUuid, status: "succeeded",
+      runtime: { engine: "tsubasa-tun", id: "onebox-tsubasa" },
+      instances: [{
+        id: reconfigureRequest.instance.id, tag: expectedTag, protocol: "tsubasa",
+        listen: { port: 15300, endPort: 15300, transport: "udp" }, tls: { security: "none" },
+        credential: { type: "password", value: "tsubasa-secret" },
+        tsubasa: { port: 15300, endPort: 15300, transport: "udp", look: "off", sni: "", tunAddr: "10.9.2.1/24,fd09::1/64", version: "310.34" },
+        resources: resources.map((resource) => resource.type === "firewallRule" ? Object.assign({}, resource, { id: "15300/udp" }) : resource),
+      }],
+      artifactVersion: "1.9.0",
+    };
+    const reconfiguredReportRes = response();
+    await routes.get("POST /api/kns/report")({ headers: { authorization: "Bearer " + reconfigureRequest.report.oneTimeToken, "content-type": "application/json" }, body: JSON.stringify(reconfiguredReport) }, reconfiguredReportRes);
+    assert.equal(reconfiguredReportRes.statusCode, 204, reconfiguredReportRes.body);
+    taskResult = {
+      exit_code: 0,
+      stdout: "KNS_STATUS=" + JSON.stringify({
+        schema: 1, adapterVersion: "1.9.0", operation: "status",
+        runtime: { engine: "tsubasa-tun", id: "onebox-tsubasa" },
+        instance: { id: request.instance.id, machineUuid, protocol: "tsubasa", tag: expectedTag, installed: true, enabled: true, serviceState: "active", healthLevel: "L1", resources: reconfiguredReport.instances[0].resources, uninstallPreview: { complete: true, serviceImpact: "stop" } },
+      }),
+    };
+    await crons.find((item) => item.expression === "@every 15s").handler();
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    const reconfiguredStateRes = response();
+    await routes.get("GET /api/kns/admin/state")({ ...admin, query: {} }, reconfiguredStateRes);
+    const reconfiguredInstance = JSON.parse(reconfiguredStateRes.body).instances.find((item) => item.id === request.instance.id);
+    assert.equal(reconfiguredInstance.options.look, "off");
+    assert.equal(reconfiguredInstance.options.tunAddr, "10.9.2.1/24,fd09::1/64");
+    assert.equal(reconfiguredInstance.listen.endPort, 15300);
+
+    const second = await post({
+      action: "install.batch", machineUuids: [machineUuid], batchId: "tsubasa-batch-02", protocol: "tsubasa",
+      listenPort: 16300, listenAddress: "::", confirm: true, options: { look: "quic", transport: "udp", sni: "www.apache.org" },
+    });
+    assert.equal(second.statusCode, 200, second.body);
+    assert.equal(JSON.parse(second.body).results[0].error.code, "tsubasa_instance_limit");
+
+    const hy2 = await post({
+      action: "install.batch", machineUuids: [machineUuid], batchId: "hy2-auto-sni-01", protocol: "hysteria2",
+      listenPort: 25443, listenAddress: "::", confirm: true, options: { sni: "" },
+    });
+    assert.equal(hy2.statusCode, 202, hy2.body);
+    const hy2Request = JSON.parse(Buffer.from(execParams.command.match(/printf %s '([A-Za-z0-9+/=]+)' \| base64 -d/)[1], "base64").toString("utf8"));
+    assert.equal(hy2Request.instance.protocol, "hysteria2");
+    assert.equal(hy2Request.instance.options.sni, "");
+    assert.deepEqual(hy2Request.runtime, { engine: "sing-box", id: "onebox-main" });
+
+    const profileRes = await post({ action: "profile.create", name: "yamabiko", formats: ["tsubasa", "mihomo-full"], protocols: ["tsubasa"], tokenRequired: false });
+    assert.equal(profileRes.statusCode, 201, profileRes.body);
+    const created = JSON.parse(profileRes.body);
+    assert.ok(created.availableSubscriptionUrls.tsubasa);
+    let yamabikoRes;
+    for (let attempt = 0; attempt < 100; attempt += 1) {
+      yamabikoRes = response();
+      await routes.get("GET /api/kns/sub")({ query: { profile: created.profile.id, format: "tsubasa" }, headers: {} }, yamabikoRes);
+      if (yamabikoRes.statusCode === 200) break;
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    assert.equal(yamabikoRes.statusCode, 200, yamabikoRes.body);
+    assert.match(yamabikoRes.body, /^tsubasa:\/\/tsubasa-secret@8\.8\.8\.8:15300\?ip=10\.9\.2\.0%2F24&obfs=tls#/);
+    const mihomoRes = response();
+    await routes.get("GET /api/kns/sub")({ query: { profile: created.profile.id, format: "mihomo-full" }, headers: {} }, mihomoRes);
+    assert.equal(mihomoRes.statusCode, 200, mihomoRes.body);
+    assert.doesNotMatch(mihomoRes.body, /tsubasa/);
+  } finally {
+    if (plugin) plugin.unload();
+    Module._load = originalLoad;
+    delete global.__storageDir__;
+    fs.rmSync(storage, { recursive: true, force: true });
+    delete require.cache[target];
+  }
+});
+
 test("existing leftover profiles drop empty native formats on load", async () => {
   const storage = fs.mkdtempSync(path.join(os.tmpdir(), "kns-legacy-constrain-"));
   const originalLoad = Module._load;
@@ -349,7 +554,7 @@ test("admin policy, task callback, remote status, and protected URI subscription
     const report = {
       schema: 1, jobId: request.jobId, machineUuid, status: "succeeded", runtime: { id: "onebox-main", engine: "sing-box" },
       instances: [{ id: request.instance.id, protocol: "vless", listen: { port: 443, transport: "tcp" }, tls: { security: "reality", sni: "www.example.com", publicKey: "public-key", shortId: "01" }, credential: { type: "uuid", value: credentialUuid, flow: "xtls-rprx-vision" }, resources: [{ type: "configFragment", id: "kns-test", owned: true, shared: false }] }],
-      artifactVersion: "1.8.0",
+      artifactVersion: "1.9.0",
     };
     const reportRes = response();
     await routes.get("POST /api/kns/report")({ headers: { authorization: "Bearer " + request.report.oneTimeToken, "content-type": "application/json" }, body: JSON.stringify(report) }, reportRes);
@@ -420,8 +625,8 @@ test("admin policy, task callback, remote status, and protected URI subscription
     await routes.get("POST /api/kns/admin/action")({ ...admin, headers: { host: "monitor.example", origin: "https://monitor.example", "content-type": "application/json" }, body: JSON.stringify({ action: "instance.status", machineUuid, instanceId: request.instance.id, idempotencyKey: "status-during-discovery" }) }, overlappingStatusRes);
     assert.equal(overlappingStatusRes.statusCode, 409);
     assert.equal(JSON.parse(overlappingStatusRes.body).error.code, "runtime_busy");
-    const legacyDiscovery = { schema: 1, adapterVersion: "1.8.0", runtime: { engine: "sing-box", id: "onebox-main" }, instances: [{ tag: "old-vless", protocol: "vless", listen: { port: 8443, address: "::", transport: "tcp" }, managed: false, importable: true, options: { security: "reality", sni: "www.example.com", method: "" }, reason: "" }] };
-    const legacyRuntimeStatus = { schema: 1, adapterVersion: "1.8.0", runtime: { engine: "sing-box", id: "onebox-main", oneboxScriptVersion: "unversioned", oneboxScriptSha256: "a".repeat(64), singBoxVersion: "1.11.0", serviceState: "active" } };
+    const legacyDiscovery = { schema: 1, adapterVersion: "1.9.0", runtime: { engine: "sing-box", id: "onebox-main" }, instances: [{ tag: "old-vless", protocol: "vless", listen: { port: 8443, address: "::", transport: "tcp" }, managed: false, importable: true, options: { security: "reality", sni: "www.example.com", method: "" }, reason: "" }] };
+    const legacyRuntimeStatus = { schema: 1, adapterVersion: "1.9.0", runtime: { engine: "sing-box", id: "onebox-main", oneboxScriptVersion: "unversioned", oneboxScriptSha256: "a".repeat(64), singBoxVersion: "1.11.0", serviceState: "active" } };
     const runtimeStatusMarker = "\nKNS_RUNTIME_STATUS=" + JSON.stringify(legacyRuntimeStatus);
     taskResult = { exit_code: 0, stdout: "KNS_DISCOVERY=" + JSON.stringify(legacyDiscovery) + runtimeStatusMarker };
     await crons.find((item) => item.expression === "@every 15s").handler();
@@ -470,11 +675,11 @@ test("admin policy, task callback, remote status, and protected URI subscription
     assert.equal(legacyRequest.instance.legacyTag, "old-vless");
     const legacyCredentialUuid = "4aaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
     const legacyExpectedTag = "kns-" + legacyRequest.instance.id;
-    const legacyClaimDiscovery = { schema: 1, adapterVersion: "1.8.0", runtime: { engine: "sing-box", id: "onebox-main" }, instances: [{ tag: legacyExpectedTag, protocol: "vless", listen: { port: 8443, address: "::", transport: "tcp" }, managed: true, importable: false, options: { security: "reality", sni: "www.example.com", method: "" }, reason: "" }] };
+    const legacyClaimDiscovery = { schema: 1, adapterVersion: "1.9.0", runtime: { engine: "sing-box", id: "onebox-main" }, instances: [{ tag: legacyExpectedTag, protocol: "vless", listen: { port: 8443, address: "::", transport: "tcp" }, managed: true, importable: false, options: { security: "reality", sni: "www.example.com", method: "" }, reason: "" }] };
     const legacyReport = {
       schema: 1, jobId: legacyRequest.jobId, machineUuid, status: "succeeded", runtime: { id: "onebox-main", engine: "sing-box" },
       instances: [{ id: legacyRequest.instance.id, legacyTag: "old-vless", tag: legacyExpectedTag, protocol: "vless", listen: { port: 8443, transport: "tcp" }, tls: { security: "reality", sni: "www.example.com", publicKey: "legacy-public-key", shortId: "01" }, credential: { type: "uuid", value: legacyCredentialUuid, flow: "xtls-rprx-vision" }, resources: [{ type: "oneboxInbound", id: legacyExpectedTag, owned: true, shared: false }] }],
-      artifactVersion: "1.8.0",
+      artifactVersion: "1.9.0",
     };
     const legacyReportRes = response();
     await routes.get("POST /api/kns/report")({ headers: { authorization: "Bearer " + legacyRequest.report.oneTimeToken, "content-type": "application/json" }, body: JSON.stringify(legacyReport) }, legacyReportRes);
@@ -511,11 +716,11 @@ test("admin policy, task callback, remote status, and protected URI subscription
     const scriptUpdateRequest = JSON.parse(Buffer.from(execParams.command.match(/printf %s '([A-Za-z0-9+/=]+)' \| base64 -d/)[1], "base64").toString("utf8"));
     assert.equal(scriptUpdateRequest.instance, null);
     assert.match(scriptUpdateRequest.upgrade.scriptSha256, /^[0-9a-f]{64}$/);
-    const scriptUpdateCallback = { schema: 1, jobId: scriptUpdateRequest.jobId, machineUuid, status: "succeeded", runtime: { id: "onebox-main", engine: "sing-box" }, instances: [], operationResult: { type: "script_update", version: "1.0.11", previousSha256: "b".repeat(64), scriptSha256: scriptUpdateRequest.upgrade.scriptSha256, changed: true }, artifactVersion: "1.8.0" };
+    const scriptUpdateCallback = { schema: 1, jobId: scriptUpdateRequest.jobId, machineUuid, status: "succeeded", runtime: { id: "onebox-main", engine: "sing-box" }, instances: [], operationResult: { type: "script_update", version: "1.0.16", previousSha256: "b".repeat(64), scriptSha256: scriptUpdateRequest.upgrade.scriptSha256, changed: true }, artifactVersion: "1.9.0" };
     const scriptUpdateReportRes = response();
     await routes.get("POST /api/kns/report")({ headers: { authorization: "Bearer " + scriptUpdateRequest.report.oneTimeToken, "content-type": "application/json" }, body: JSON.stringify(scriptUpdateCallback) }, scriptUpdateReportRes);
     assert.equal(scriptUpdateReportRes.statusCode, 204);
-    const scriptRuntimeStatus = { schema: 1, adapterVersion: "1.8.0", runtime: { engine: "sing-box", id: "onebox-main", oneboxScriptVersion: "1.0.11", oneboxScriptSha256: scriptUpdateRequest.upgrade.scriptSha256, singBoxVersion: "1.11.0", serviceState: "active" } };
+    const scriptRuntimeStatus = { schema: 1, adapterVersion: "1.9.0", runtime: { engine: "sing-box", id: "onebox-main", oneboxScriptVersion: "1.0.16", oneboxScriptSha256: scriptUpdateRequest.upgrade.scriptSha256, singBoxVersion: "1.11.0", serviceState: "active" } };
     taskResult = { exit_code: 0, stdout: "KNS_RUNTIME_STATUS=" + JSON.stringify(scriptRuntimeStatus) };
     await crons.find((item) => item.expression === "@every 15s").handler();
     await new Promise((resolve) => setTimeout(resolve, 15));
@@ -532,11 +737,11 @@ test("admin policy, task callback, remote status, and protected URI subscription
     const kernelUpdateRequest = JSON.parse(Buffer.from(execParams.command.match(/printf %s '([A-Za-z0-9+/=]+)' \| base64 -d/)[1], "base64").toString("utf8"));
     assert.equal(kernelUpdateRequest.instance, null);
     assert.equal(kernelUpdateRequest.upgrade.version, "latest");
-    const kernelUpdateCallback = { schema: 1, jobId: kernelUpdateRequest.jobId, machineUuid, status: "succeeded", runtime: { id: "onebox-main", engine: "sing-box" }, instances: [], operationResult: { type: "kernel_update", requestedVersion: "latest", previousVersion: "1.11.0", singBoxVersion: "1.12.0", serviceState: "active" }, artifactVersion: "1.8.0" };
+    const kernelUpdateCallback = { schema: 1, jobId: kernelUpdateRequest.jobId, machineUuid, status: "succeeded", runtime: { id: "onebox-main", engine: "sing-box" }, instances: [], operationResult: { type: "kernel_update", requestedVersion: "latest", previousVersion: "1.11.0", singBoxVersion: "1.12.0", serviceState: "active" }, artifactVersion: "1.9.0" };
     const kernelUpdateReportRes = response();
     await routes.get("POST /api/kns/report")({ headers: { authorization: "Bearer " + kernelUpdateRequest.report.oneTimeToken, "content-type": "application/json" }, body: JSON.stringify(kernelUpdateCallback) }, kernelUpdateReportRes);
     assert.equal(kernelUpdateReportRes.statusCode, 204);
-    const kernelRuntimeStatus = { schema: 1, adapterVersion: "1.8.0", runtime: { engine: "sing-box", id: "onebox-main", oneboxScriptVersion: "1.0.11", oneboxScriptSha256: scriptUpdateRequest.upgrade.scriptSha256, singBoxVersion: "1.12.0", serviceState: "active" } };
+    const kernelRuntimeStatus = { schema: 1, adapterVersion: "1.9.0", runtime: { engine: "sing-box", id: "onebox-main", oneboxScriptVersion: "1.0.16", oneboxScriptSha256: scriptUpdateRequest.upgrade.scriptSha256, singBoxVersion: "1.12.0", serviceState: "active" } };
     taskResult = { exit_code: 0, stdout: "KNS_RUNTIME_STATUS=" + JSON.stringify(kernelRuntimeStatus) };
     await crons.find((item) => item.expression === "@every 15s").handler();
     await new Promise((resolve) => setTimeout(resolve, 15));
@@ -550,7 +755,7 @@ test("admin policy, task callback, remote status, and protected URI subscription
     await routes.get("POST /api/kns/admin/action")({ ...admin, headers: { host: "monitor.example", origin: "https://monitor.example", "content-type": "application/json" }, body: JSON.stringify({ action: "runtime.kernel.update", machineUuid, version: "latest", confirm: true, idempotencyKey: "runtime-kernel-update-callback-missing" }) }, kernelCallbackMissingRes);
     assert.equal(kernelCallbackMissingRes.statusCode, 202, kernelCallbackMissingRes.body);
     const kernelCallbackMissingRequest = JSON.parse(Buffer.from(execParams.command.match(/printf %s '([A-Za-z0-9+/=]+)' \| base64 -d/)[1], "base64").toString("utf8"));
-    taskResult = { exit_code: 1, stdout: "KNS_RUNTIME_STATUS=" + JSON.stringify({ schema: 1, adapterVersion: "1.8.0", runtime: { engine: "sing-box", id: "onebox-main", oneboxScriptVersion: "1.0.11", oneboxScriptSha256: scriptUpdateRequest.upgrade.scriptSha256, singBoxVersion: "1.13.0", serviceState: "active" } }) };
+    taskResult = { exit_code: 1, stdout: "KNS_RUNTIME_STATUS=" + JSON.stringify({ schema: 1, adapterVersion: "1.9.0", runtime: { engine: "sing-box", id: "onebox-main", oneboxScriptVersion: "1.0.16", oneboxScriptSha256: scriptUpdateRequest.upgrade.scriptSha256, singBoxVersion: "1.13.0", serviceState: "active" } }) };
     await crons.find((item) => item.expression === "@every 15s").handler();
     await new Promise((resolve) => setTimeout(resolve, 15));
     const kernelCallbackMissingStateRes = response();
@@ -621,7 +826,7 @@ test("admin policy, task callback, remote status, and protected URI subscription
     const created = JSON.parse(profileRes.body);
     const url = new URL(created.tokenUrl);
     assert.deepEqual(Object.keys(created.subscriptionUrls).sort(), ["mihomo-full", "uri"]);
-    assert.equal(Object.keys(created.availableSubscriptionUrls).length, 21);
+    assert.equal(Object.keys(created.availableSubscriptionUrls).length, 22);
     for (const format of ["loon", "surge", "quanx", "shadowrocket", "singbox-full"]) {
       const available = new URL(created.availableSubscriptionUrls[format]);
       assert.equal(available.searchParams.get("format"), format);

@@ -17,7 +17,7 @@ node --test tests/store.test.js
 3. 安装升级 ZIP；确认 Komari 页面状态路由、插件日志、机器清单和订阅格式后，再对一台已授权探针跑只读 status。
 4. 若插件不能正常加载，先禁用插件并恢复原 ZIP。不要删除新 storage 或启动不认识 schema 的旧插件。
 5. 若从加密导出恢复，在管理页选择文件并输入原口令；导入会保留 `pre-import-*`。若从每日 state/key 恢复，停止插件写入后按日恢复匹配文件并保留 `pre-restore-*`。重新启用后核对 profile token、实例凭据可用性和备份清单。
-6. 若远程 OneBox 配置需要回滚，优先使用 adapter 事务已保留的配置备份，并核对非 KNS inbound、服务状态和防火墙规则。卸载 KNS 实例不卸载共享 OneBox Runtime。
+6. 若远程 OneBox 配置需要回滚，优先使用 adapter 事务已保留的配置、密钥和服务备份，并核对非 KNS inbound、服务状态和防火墙规则。卸载共享 sing-box 实例不卸载共享 OneBox Runtime；Tsubasa 实例卸载会移除其独立服务和配置，升级前仍需保留 OneBox 的事务恢复能力。
 7. 保存前后 state revision、job ID、日志时间、目标机状态与订阅 URL 可用性作为验收证据。
 
 ## 未完成项

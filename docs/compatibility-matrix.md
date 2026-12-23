@@ -5,10 +5,11 @@
 | 组件 | 本次识别/实现 | 验收状态 |
 | --- | --- | --- |
 | Komari Server | manifest 声明 `>=1.4.3`。官方 1.4.3 源码已包含本插件所需的路由、cron、系统 RPC、Node `fs`/`crypto`/`url` 等 API；该静态源码核验范围的最低 tag 是 1.4.3，未在该版运行时验收。用户管理后台实际观察到 `1.6.1 (96cf0f7)`，官方 tag 对应提交 `96cf0f79d8cfdf6cc8be54fd1976bbc026d58f7f` | 目标面板已运行 KNS v1.0.0。机器中心页、分开的 OneBox 脚本/内核维护操作、默认订阅档案及临时链接的复制/二维码显示经过目标 UI 操作；临时 token 已撤销。完整安装向导、订阅客户端、响应式/键盘与完整 OneBox 生命周期未验收 |
-| KNS `1.3.5` 安装前核查 | 勾选即只读核查、旧任务终止证据与后续扫描、全部阻塞任务确认入口、扫描端口避让 | 本次仅做代码审阅、JavaScript / shell 语法及发布包一致性检查；未在目标面板执行新向导，未连接 VPS，未做 TLS / Reality 握手 |
+| KNS `1.4.0` Tsubasa 与自动 SNI | Tsubasa 独立 Runtime 的安装、扫描、接管、重配置、重装、启停、状态、卸载；Hysteria2/TLS SNI 留空由 OneBox 优选；`tsubasa://` 订阅 | 本地 Node 全量测试 157/157、Chrome Playwright 管理页验收 6/6、KNS/OneBox shell 语法、适配器生命周期与回滚模拟、Alpine 3.22 容器内真实 `tsubasa-tun 310.34` 配置校验及链接生成通过；尚未在目标面板复测本轮功能，也未做 yamabiko 实际代理流量测试 |
 | Komari Agent | 目标 Agent 版本未提供；使用 `admin:exec` 与 `admin:getSpecificTaskResult` | 一台在线探针只读扫描及两个 Runtime 维护 Job 成功；扫描仍发现一个 OneBox 入站并保留原节点。Agent 版本未知；安装新节点、重配置、启停和卸载未在目标探针执行 |
-| OneBox | adapter schema 1，版本 `1.8.0`；[Release `v1.0.11`](https://github.com/liuarui/onebox/releases/tag/v1.0.11)，脚本版本 `1.0.11`，固定 SHA-256 `e0eb2f7a9b60fa508aa4fc07fa0b4eb36c72363340b3662f4f962777faaab67a` | OneBox `1.0.5` 的管理脚本更新操作已在目标探针成功，既有节点配置保持；`1.0.6` 的候选清单更新通过本地静态检查；`1.0.7` 和 `1.0.8` 的地区标签与优先排序通过静态检查；`1.0.9` 的两个新增欧洲候选通过组织身份及 DNS/IPv4 ASN 核对，未做本地握手测试；`1.0.10` 的非微软自签默认域名与证书 CN 回退通过本地静态检查和 shell 语法检查；`1.0.11` 的菜单浏览与操作锁分离、节点锁内复核通过 shell 语法检查和隔离 Debian 菜单行为检查，未做本地 TLS/Reality 握手测试。仍需在目标探针重新执行脚本更新和节点生命周期验收。仅一台 Linux 探针实测，不代表完整 OS/LXC 矩阵 |
+| OneBox | adapter schema 1，版本 `1.9.0`；[Release `v1.0.16`](https://github.com/liuarui/onebox/releases/tag/v1.0.16)，脚本版本 `1.0.16`，固定 SHA-256 `90d8509c46c39fc2f41873b935d34f967c8103915eaa883226defbb813431c53` | 本轮 shell 语法、适配器 schema、Tsubasa 生命周期/回滚模拟及 Alpine 3.22 容器真实二进制配置/链接检查通过；未在目标探针执行本轮脚本更新、systemd/OpenRC 服务启动、防火墙联动或 yamabiko 代理流量验收。早期 `1.0.5` 至 `1.0.11` 的目标探针证据不代表 `1.0.16`；不代表完整 OS/LXC 矩阵 |
 | sing-box | OneBox 共享 `onebox-main` Runtime | 目标探针的独立内核维护操作成功；之后观察到 `1.14.4` 且服务 `active`。未验证真实客户端导入或代理流量连通，也未对该目标二进制执行配置 `check` |
+| Tsubasa / yamabiko | OneBox 独立 `onebox-tsubasa` Runtime | 真实 `tsubasa-tun 310.34` 在 Alpine 容器内通过配置生成、配置校验和链接生成；容器无 init，使用模拟服务/防火墙函数。目标 VPS 的系统服务、TUN、NAT、防火墙与 yamabiko 实际连接仍待验收 |
 | Mihomo | 输出 Mihomo full/provider YAML | 已检查生成文本片段；未用冻结客户端导入 |
 | SubConverter | 可选外部转换；KNS 默认关闭并只接受显式配置的 HTTPS `/sub` 地址。旧状态中的 HTTP 地址会在生成链接时重新校验并被忽略 | 历史上曾用虚构 VLESS URI 对 SubConverter-Extended `v1.9.7` 的 HTTP `/sub` 做只读 GET；这只说明服务接受过合成请求，不证明当前 KNS 会提供该 HTTP 链接、节点清单纯净或客户端兼容。没有向转换器发送真实 KNS token；当前 HTTPS 转换链路和客户端导入仍待验收 |
 | 操作系统 | installer 既有支持平台以 OneBox 的 Linux / systemd 或 OpenRC 检测为准；未实测架构清单 | 待目标系统矩阵验证 |
@@ -21,19 +22,21 @@
 | 协议 | OneBox | URI | Mihomo | sing-box | 备注 |
 | --- | --- | --- | --- | --- | --- |
 | VLESS + Reality | 支持 | 支持 | 支持 | 支持 | 适配器限定 Reality；需客户端实际导入 |
-| Trojan + TLS | 支持 | 支持 | 支持 | 支持 | 需 SNI |
+| Trojan + TLS | 支持 | 支持 | 支持 | 支持 | SNI 可留空自动优选 |
 | VMess + TLS | 支持 | 支持 | 支持 | 支持 | alterId 固定 0 |
 | Shadowsocks | 支持 | 支持 | 支持 | 支持 | 支持列表见 UI；URI 规范有客户端差异 |
-| Hysteria2 | 支持 | 支持 | 支持 | 支持 | UDP 健康仅 `unverified`；证书、SNI、ALPN 需实测 |
+| Hysteria2 | 支持 | 支持 | 支持 | 支持 | SNI 可留空自动优选；UDP 健康仅 `unverified`；证书、ALPN 需实测 |
 | TUIC | 支持 | 支持 | 支持 | 支持 | UDP 健康仅 `unverified`；证书、ALPN 需实测 |
 | AnyTLS | 支持 | 支持 | 支持 | 支持 | 目标客户端对 AnyTLS 的版本支持需核实 |
+| Tsubasa | 支持 | `tsubasa://` | 跳过 | 跳过 | 独立 `tsubasa-tun` Runtime；每机一个；Loon/Surge 等同样跳过；SNI 禁止 Cloudflare |
 
 ## 当前不覆盖
 
 - OneBox 以外的远端安装器/Runtime。
 - DNS 服务商写记录、证书签发、NAT 或云安全组 API。
 - gRPC/WebSocket 等当前 adapter schema 未支持的传输。
-- KNS 内置 Surge、Loon、Quantumult X 原生序列化器；这些格式通过外部 SubConverter target 链接提供，实际转换与客户端导入待验收。
+- KNS 已内置 Loon、Surge、Quantumult X 等序列化器，但对应客户端版本、规则片段与真实导入仍待验收；外部 SubConverter 仍是额外 target。
+- Tsubasa 的 yamabiko 客户端实际导入、代理流量和 LXC 内 TUN/防火墙联动。
 - UDP/QUIC L3 握手和代理可用性检测。
 - Komari private_site 下的真实匿名订阅兼容测试。
 

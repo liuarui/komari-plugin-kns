@@ -396,3 +396,40 @@ test("default subscriptions keep the reachable dual-stack family when the other 
   assert.match(ipv6Down.body, /8\.8\.8\.8/);
   assert.doesNotMatch(ipv6Down.body, /2606:4700:4700::1111/);
 });
+
+test("Tsubasa subscriptions emit yamabiko links and omit them from native configs", () => {
+  const instance = {
+    id: "tsubasa_1", machineUuid: "machine", name: "Tsubasa-机器-15300", protocol: "tsubasa",
+    enabled: true, publish: true, listen: { port: 15300, endPort: 15307, transport: "udp" },
+    endpoint: { host: "2001:db8::1", port: 15300 }, tls: { security: "quic", sni: "www.cesnet.cz" },
+    credential: { type: "password", value: "p@ss word" },
+    tsubasa: { port: 15300, endPort: 15307, transport: "auto", look: "quic", sni: "www.cesnet.cz", tunAddr: "10.9.0.1/24", version: "310.34" },
+    health: { state: "healthy" }, tags: [],
+  };
+  const state = { legacyNodes: [], instances: [instance] };
+  const decrypt = () => { throw new Error("plaintext must not decrypt"); };
+  const uri = buildSubscription(state, { instanceIds: null }, "uri", decrypt);
+  assert.equal(uri.successCount, 1);
+  assert.equal(uri.body, "tsubasa://p%40ss%20word@[2001:db8::1]:15300?ip=10.9.0.0%2F24&look=quic&sni=www.cesnet.cz&transport=faketcp-auto#Tsubasa-%E6%9C%BA%E5%99%A8-15300\n");
+  const yamabiko = buildSubscription(state, { instanceIds: null }, "tsubasa", decrypt);
+  assert.equal(yamabiko.body, uri.body);
+  const base64 = buildSubscription(state, { instanceIds: null }, "v2rayn", decrypt);
+  assert.match(Buffer.from(base64.body, "base64").toString("utf8"), /^tsubasa:\/\//);
+  const native = buildSubscription(state, { instanceIds: null }, "mihomo-full", decrypt);
+  assert.equal(native.successCount, 0);
+  assert.equal(native.skippedCount, 1);
+  assert.doesNotMatch(native.body, /tsubasa/);
+});
+
+test("Tsubasa key-masked links support look off and dual-stack TUN settings", () => {
+  const state = { legacyNodes: [], instances: [{
+    id: "tsubasa_off", machineUuid: "machine", name: "off-node", protocol: "tsubasa",
+    enabled: true, publish: true, listen: { port: 15300, transport: "udp" },
+    endpoint: { host: "node.example.com", port: 15300 }, tls: { security: "none" },
+    credential: { type: "password", value: "secret" },
+    tsubasa: { look: "off", transport: "udp", sni: "", tunAddr: "10.9.2.1/24,fd09::1/64", version: "310.34" },
+    health: { state: "healthy" }, tags: [],
+  }] };
+  const result = buildSubscription(state, {}, "tsubasa", () => { throw new Error("no decrypt"); });
+  assert.equal(result.body, "tsubasa://secret@node.example.com:15300?ip=10.9.2.0%2F24&obfs=tls#off-node\n");
+});

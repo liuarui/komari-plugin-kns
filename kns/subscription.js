@@ -12,7 +12,7 @@ function cleanLabel(value) {
   return String(value || "node").replace(/[\r\n\u0000-\u001f]/g, " ").trim().slice(0, 80) || "node";
 }
 
-const PROTOCOL_DISPLAY_NAMES = { vless: "VLESS", hysteria2: "Hysteria2", trojan: "Trojan", vmess: "VMess", shadowsocks: "Shadowsocks", tuic: "TUIC", anytls: "AnyTLS" };
+const PROTOCOL_DISPLAY_NAMES = { vless: "VLESS", hysteria2: "Hysteria2", trojan: "Trojan", vmess: "VMess", shadowsocks: "Shadowsocks", tuic: "TUIC", anytls: "AnyTLS", tsubasa: "Tsubasa" };
 function protocolDisplayName(protocol) {
   return PROTOCOL_DISPLAY_NAMES[String(protocol || "").toLowerCase()] || String(protocol || "node");
 }
@@ -188,6 +188,44 @@ function encodeUri(proxy, instance) {
   }
 }
 
+function ipv4NetworkCidr(value) {
+  const cidr = String(value || "").split(",")[0].trim();
+  const parts = cidr.split("/");
+  if (parts.length !== 2 || !/^\d+$/.test(parts[1])) return "";
+  const octets = parts[0].split(".").map(Number);
+  const prefix = Number(parts[1]);
+  if (octets.length !== 4 || octets.some((part) => !Number.isInteger(part) || part < 0 || part > 255) || prefix < 0 || prefix > 32) return "";
+  const numeric = ((octets[0] << 24) | (octets[1] << 16) | (octets[2] << 8) | octets[3]) >>> 0;
+  const mask = prefix === 0 ? 0 : (0xffffffff << (32 - prefix)) >>> 0;
+  const network = (numeric & mask) >>> 0;
+  return [network >>> 24, network >>> 16 & 255, network >>> 8 & 255, network & 255].join(".") + "/" + prefix;
+}
+
+function encodeTsubasaUri(instance) {
+  const credential = instance.credential || {};
+  const tsubasa = instance.tsubasa || {};
+  const options = instance.options || {};
+  const endpoint = endpointOf(instance);
+  const password = credValue(credential, ["value", "password", "auth"]);
+  const look = String(tsubasa.look || options.look || "quic").toLowerCase();
+  const transport = String(tsubasa.transport || options.transport || "udp").toLowerCase();
+  const tunAddr = String(tsubasa.tunAddr || options.tunAddr || "10.9.0.1/24");
+  const sni = String(tsubasa.sni || (instance.tls && instance.tls.sni) || options.sni || "");
+  const ip = ipv4NetworkCidr(tunAddr);
+  if (!credential || !password || !endpoint.host || !endpoint.port || !ip) return "";
+  if (look === "quic" && !sni) return "";
+  const values = { ip };
+  if (look === "quic") {
+    values.look = "quic";
+    values.sni = sni;
+  } else {
+    values.obfs = "tls";
+  }
+  if (transport === "auto") values.transport = "faketcp-auto";
+  const name = cleanLabel(instance.name || instance.tag || (instance.protocol + "-" + instance.id));
+  return "tsubasa://" + encodeURIComponent(password) + "@" + hostPort(endpoint.host, endpoint.port) + "?" + query(values) + "#" + encodeURIComponent(name);
+}
+
 function profileSelection(profile) {
   return {
     ids: Array.isArray(profile.instanceIds) && profile.instanceIds.length ? new Set(profile.instanceIds) : null,
@@ -342,6 +380,7 @@ function prepareSubscription(state, profile, decrypt) {
   const identities = [];
   const uris = [];
   const representedInstanceIds = new Set();
+  const nativeInstanceIds = new Set();
   const candidateCount = (state.instances || []).filter((instance) => instance.enabled && instance.publish !== false && !instance.deletedAt).length;
   const connectionFingerprints = new Set();
   for (const instance of selected) {
@@ -371,6 +410,16 @@ function prepareSubscription(state, profile, decrypt) {
       if (!hosts[index]) continue;
       const copy = Object.assign({}, restored, { endpoint: Object.assign({}, endpoint, { host: hosts[index] }) });
       if (hosts.length > 1) copy.name = cleanLabel(restored.name || restored.tag || restored.id) + (String(hosts[index]).includes(":") ? "-IPv6" : "-IPv4");
+      if (String(copy.protocol || "").toLowerCase() === "tsubasa") {
+        const uri = encodeTsubasaUri(copy);
+        if (!uri) continue;
+        const fingerprint = "tsubasa://" + uri.slice(uri.indexOf("@"));
+        if (connectionFingerprints.has(fingerprint)) continue;
+        connectionFingerprints.add(fingerprint);
+        uris.push(uri);
+        representedInstanceIds.add(instance.id);
+        continue;
+      }
       const proxy = commonProxy(copy);
       if (!proxy) continue;
       const fingerprintData = Object.assign({}, proxy);
@@ -385,6 +434,7 @@ function prepareSubscription(state, profile, decrypt) {
         suffix: cleanLabel(instance.id || "node").slice(0, 40) + "-" + (family ? "IPv" + family : "host") + "-" + proxy.port,
       });
       representedInstanceIds.add(instance.id);
+      nativeInstanceIds.add(instance.id);
       const uri = encodeUri(proxy, copy);
       if (uri) uris.push(uri);
     }
@@ -408,7 +458,8 @@ function prepareSubscription(state, profile, decrypt) {
     } catch (_) {}
   }
   const skippedCount = Math.max(0, candidateCount - representedInstanceIds.size);
-  return { proxies: assignNativeNames(proxies, identities), uris, skippedCount };
+  const nativeSkippedCount = Math.max(0, candidateCount - nativeInstanceIds.size);
+  return { proxies: assignNativeNames(proxies, identities), uris, skippedCount, nativeSkippedCount, candidateCount };
 }
 
 function clientName(proxy) {
@@ -576,29 +627,34 @@ function ssd(proxies) {
 
 function renderSubscription(prepared, format) {
   const { proxies, uris, skippedCount } = prepared;
-  const clientResult = (result) => ({ body: result.body, contentType: result.contentType, successCount: result.successCount, skippedCount: skippedCount + result.skipped });
+  const nativeSkippedCount = prepared.nativeSkippedCount == null ? skippedCount : prepared.nativeSkippedCount;
+  const candidateCount = prepared.candidateCount == null ? proxies.length : prepared.candidateCount;
+  const clientResult = (result) => ({ body: result.body, contentType: result.contentType, successCount: result.successCount, skippedCount: nativeSkippedCount + result.skipped });
+  const uriResult = (result) => ({ body: result.body, contentType: result.contentType, successCount: result.successCount, skippedCount: result.skipped });
+  const uriListResult = (result) => ({ body: result.body, contentType: result.contentType, successCount: result.successCount, skippedCount: skippedCount + (result.skipped || 0) });
   switch (format) {
     case "uri": return { body: uris.join("\n") + (uris.length ? "\n" : ""), contentType: "text/plain; charset=utf-8", successCount: uris.length, skippedCount };
-    case "mihomo-full": return { body: mihomo(proxies, false), contentType: "application/yaml; charset=utf-8", successCount: proxies.length, skippedCount };
-    case "mihomo-provider": return { body: mihomo(proxies, true), contentType: "application/yaml; charset=utf-8", successCount: proxies.length, skippedCount };
-    case "singbox-outbounds": return { body: JSON.stringify(singbox(proxies, false), null, 2) + "\n", contentType: "application/json; charset=utf-8", successCount: proxies.length, skippedCount };
-    case "singbox-full": return { body: JSON.stringify(singbox(proxies, true), null, 2) + "\n", contentType: "application/json; charset=utf-8", successCount: proxies.length, skippedCount };
+    case "tsubasa": return uriResult(uriByScheme(uris, "tsubasa", candidateCount));
+    case "mihomo-full": return { body: mihomo(proxies, false), contentType: "application/yaml; charset=utf-8", successCount: proxies.length, skippedCount: nativeSkippedCount };
+    case "mihomo-provider": return { body: mihomo(proxies, true), contentType: "application/yaml; charset=utf-8", successCount: proxies.length, skippedCount: nativeSkippedCount };
+    case "singbox-outbounds": return { body: JSON.stringify(singbox(proxies, false), null, 2) + "\n", contentType: "application/json; charset=utf-8", successCount: proxies.length, skippedCount: nativeSkippedCount };
+    case "singbox-full": return { body: JSON.stringify(singbox(proxies, true), null, 2) + "\n", contentType: "application/json; charset=utf-8", successCount: proxies.length, skippedCount: nativeSkippedCount };
     case "loon": return clientResult(loon(proxies));
     case "surge": return clientResult(surge(proxies, true));
     case "surfboard": return clientResult(surge(proxies, false));
     case "quanx": return clientResult(quanx(proxies));
     case "quan": return clientResult(quan(proxies));
     case "stash":
-    case "mellow": return { body: mihomo(proxies, false), contentType: "application/yaml; charset=utf-8", successCount: proxies.length, skippedCount };
+    case "mellow": return { body: mihomo(proxies, false), contentType: "application/yaml; charset=utf-8", successCount: proxies.length, skippedCount: nativeSkippedCount };
     case "shadowrocket":
     case "v2rayn":
-    case "v2rayng": return clientResult(base64UriList(uris));
-    case "ss": return clientResult(uriByScheme(uris, "ss", proxies.length));
-    case "sssub": return clientResult(sssub(uris, proxies.length));
+    case "v2rayng": return uriListResult(base64UriList(uris));
+    case "ss": return uriResult(uriByScheme(uris, "ss", candidateCount));
+    case "sssub": return uriResult(sssub(uris, candidateCount));
     case "ssd": return clientResult(ssd(proxies));
-    case "trojan": return clientResult(uriByScheme(uris, "trojan", proxies.length));
-    case "vless": return clientResult(uriByScheme(uris, "vless", proxies.length));
-    case "hysteria2": return clientResult(uriByScheme(uris, "hysteria2", proxies.length));
+    case "trojan": return uriResult(uriByScheme(uris, "trojan", candidateCount));
+    case "vless": return uriResult(uriByScheme(uris, "vless", candidateCount));
+    case "hysteria2": return uriResult(uriByScheme(uris, "hysteria2", candidateCount));
     default: throw new Error("Unsupported subscription format.");
   }
 }
@@ -612,4 +668,4 @@ function buildSubscriptions(state, profile, formats, decrypt) {
   return Object.fromEntries(formats.map((format) => [format, renderSubscription(prepared, format)]));
 }
 
-module.exports = { buildSubscriptions, buildSubscription, commonProxy, encodeUri, filterInstances, hostPort, mihomo, quoteYaml, singbox, subscriptionNodeName };
+module.exports = { buildSubscriptions, buildSubscription, commonProxy, encodeUri, encodeTsubasaUri, filterInstances, hostPort, mihomo, quoteYaml, singbox, subscriptionNodeName };

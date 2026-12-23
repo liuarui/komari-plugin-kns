@@ -12,11 +12,11 @@
 | `GET /api/kns/admin/export` | Admin | 兼容路径，返回 `405 encrypted_export_required`；原始状态导出已关闭 |
 | `POST /api/kns/admin/import` | Admin + 受信 Origin | 校验并恢复口令加密导出；请求体上限 16 MiB，导入前保留本地 state/key 副本 |
 | `POST /api/kns/report` | OneBox Bearer token | OneBox 一次性任务回调；不需要管理员 session |
-| `GET /api/kns/sub?profile=…&format=…&token=…` | 高熵订阅 token | 输出 URI、Mihomo 或 sing-box 订阅 |
+| `GET /api/kns/sub?profile=…&format=…&token=…` | 高熵订阅 token | 输出 URI、Mihomo、sing-box、Loon、Tsubasa 等内置订阅格式 |
 | `GET /api/onebox-bridge/subscribe?token=…` | 旧版 token | 迁移订阅的 URI 兼容路由 |
 | `GET /api/onebox-bridge/state` | Admin | 旧版只读状态路由 |
 
-KNS 原生订阅格式为 `uri`、`mihomo-full`、`mihomo-provider`、`singbox-full`、`singbox-outbounds`。GET 只读取已生成的加密快照，不在请求期间构建订阅；响应有 ETag、`Vary: Authorization, Cookie`、`X-Content-Type-Options: nosniff` 和 no-store 缓存控制，并返回快照生成时间、成功数和跳过数。`success` 按输出条目计数（URI 行或配置节点）；`skipped` 按未输出的已发布实例计数。快照尚未生成或来源哈希已过期时返回 `503` 与 `Retry-After: 2`；档案/实例变更会触发生成，另有每 5 分钟兜底刷新。订阅档案含 `uri` 且已显式配置 HTTPS 转换器时，创建/轮换令牌的响应还会生成 SubConverter target 链接：`clash`、`clashr`、`surge`、`quan`、`quanx`、`loon`、`surfboard`、`stash`、`mellow`、`singbox`、`ss`、`ssd`、`ssr`、`sssub`、`v2ray`、`v2rayn`、`v2rayng`、`shadowrocket`、`trojan`、`vless`、`hysteria2`、`mixed`。该白名单已从用户配置的 SubConverter-Extended `/sub` 响应核对；这些是外部转换链接，不是 KNS 原生格式，目标无法表达的协议可能被转换器跳过。[上游 target 说明](https://github.com/tindy2013/subconverter/blob/master/README.md#supported-types)
+KNS 原生订阅格式为 `uri`、`tsubasa`、`mihomo-full`、`mihomo-provider`、`singbox-full`、`singbox-outbounds`、`loon`、`surge`、`surfboard`、`quanx`、`quan`、`shadowrocket`、`stash`、`mellow`、`v2rayn`、`v2rayng`、`ss`、`sssub`、`ssd`、`trojan`、`vless`、`hysteria2`。GET 优先读取已生成的明文快照；快照缺失、不可读或来源哈希已过期时，会从 state 直接构建本次响应并触发后台刷新，只有直接构建也失败时才返回 `503` 与 `Retry-After: 2`。响应有 ETag、`Vary: Authorization, Cookie`、`X-Content-Type-Options: nosniff` 和 no-store 缓存控制，并返回快照生成时间、成功数和跳过数。`success` 按输出条目计数（URI 行或配置节点）；`skipped` 按未输出的已发布实例计数。Tsubasa 会进入 URI、`tsubasa` 和 V2RayN 系列等 URI 列表；Mihomo、sing-box、Loon、Surge 等无法表示它的格式会跳过并计入 `skipped`。档案/实例变更会触发生成，另有每 5 分钟兜底刷新。订阅档案含 `uri` 且已显式配置 HTTPS 转换器时，创建/轮换令牌的响应还会生成 SubConverter target 链接：`clash`、`clashr`、`surge`、`quan`、`quanx`、`loon`、`surfboard`、`stash`、`mellow`、`singbox`、`ss`、`ssd`、`ssr`、`sssub`、`v2ray`、`v2rayn`、`v2rayng`、`shadowrocket`、`trojan`、`vless`、`hysteria2`、`mixed`。该白名单已从用户配置的 SubConverter-Extended `/sub` 响应核对；这些是外部转换链接，不是 KNS 原生格式，目标无法表达的协议可能被转换器跳过。[上游 target 说明](https://github.com/tindy2013/subconverter/blob/master/README.md#supported-types)
 
 ## `POST /admin/action` 动作
 
@@ -32,14 +32,14 @@ KNS 原生订阅格式为 `uri`、`mihomo-full`、`mihomo-provider`、`singbox-f
 | `machine.sync` | 无 | 同步探针快照；已配置自动部署策略时，新发现的探针才会入队 |
 | `settings.defaults.update` | `defaultNode`, `autoProvisionNewProbes`, 开启时必须 `confirmAutoProvision:true` | 只影响后续新探针；关闭时取消未派发队列，不撤回已派发任务 |
 | `autoProvision.retry` | `machineUuid`, `confirm:true` | 仅重试失败且无已登记默认节点、在线、已授权且无活动任务的目标 |
-| `install.batch` | `machineUuids[]`, `batchId`, 协议配置, `confirm:true`, 可选 `twoFactorCode` | `202` 逐目标返回已受理/阻断/错误与 Job；相同批次 ID 和参数复用原任务，最多 10 台 |
+| `install.batch` | `machineUuids[]`, `batchId`, 协议配置, `confirm:true`, 可选 `twoFactorCode` | `202` 逐目标返回已受理/阻断/错误与 Job；相同批次 ID 和参数复用原任务，最多 10 台。Tsubasa 可带 `options.look`、`options.transport`、`options.endPort`、`options.tunAddr`、`options.tsubasaVersion`，每台机器限一个实例 |
 | `machine.discover` | `machineUuid`, `idempotencyKey` | `202` 单机只读扫描任务；管理页不要求输入 2FA；结果和可纳入节点直接显示在机器卡片中，不含节点凭据 |
 | `machine.install.check` | `machineUuid`, `idempotencyKey` | 安装前只读核查，要求在线、已授权且 Runtime 空闲；返回 `machine.discover` Job，带 `installPreflight:true`。先检查旧变更任务终止证据，再派发只读扫描。无法确认旧任务时返回 `200`、`ok:false` 和失败 Job；成功派发返回 `202`，相同核查正在执行时复用 Job |
 | `runtime.script.update` | `machineUuid`, `confirm:true`, `idempotencyKey`, 可选 `twoFactorCode` | `202` 更新 OneBox 管理脚本；要求在线、已授权、30 分钟内扫描发现 OneBox、配置 HTTPS 回调并且共享 Runtime 空闲。以固定 SHA-256 核验产物，并检查 Agent、一次性回调和远端脚本版本/摘要 |
 | `runtime.kernel.update` | `machineUuid`, `version:"latest"`, `confirm:true`, `idempotencyKey`, 可选 `twoFactorCode` | `202` 独立升级 sing-box 稳定版内核；影响该机全部 KNS 节点，保持升级前运行/停止状态；以 Agent、一次性回调、内核版本和服务状态双重核验 |
-| `machine.import` | `machineUuid`, `legacyTag`, `confirm:true`, `idempotencyKey`, 可选 `name`, `endpointHost`, `externalPort` | `202` 接管任务；迁移入站 tag 并重载共享 sing-box 服务，通过一次性 HTTPS 回调登记节点和凭据；默认按协议、机器名和公网端口命名 |
+| `machine.import` | `machineUuid`, `legacyTag`, `confirm:true`, `idempotencyKey`, 可选 `name`, `endpointHost`, `externalPort` | `202` 接管任务；共享 sing-box 节点迁移入站 tag 并重载服务，Tsubasa 节点迁移 `/etc/onebox/tsubasa.json`/配置并重载其独立服务；通过一次性 HTTPS 回调登记节点和凭据；默认按协议、机器名和公网端口命名 |
 | `settings.update` | `publicBaseUrl`（HTTPS），可选 `converterUrl`（留空关闭或 HTTPS `/sub` URL）, `converterTarget`（见支持列表）, `privateSite` | 更新回调、订阅转换和私有地址设置；HTTP SubConverter 地址拒绝 |
-| `install` | `machineUuid`, `protocol`, `listenPort`, `listenAddress`, `options`, 可选 `name`, `tags`, `endpointHost`, `externalPort`, `idempotencyKey`, `confirm:true`, `twoFactorCode` | `202` job |
+| `install` | `machineUuid`, `protocol`, `listenPort`, `listenAddress`, `options`, 可选 `name`, `tags`, `endpointHost`, `externalPort`, `idempotencyKey`, `confirm:true`, `twoFactorCode` | `202` job。Hysteria2、TUIC、AnyTLS、Trojan、VMess 与 Tsubasa QUIC 的 `options.sni` 可留空，由 OneBox 自动优选；Tsubasa 使用独立 Runtime 并额外接受上述 Tsubasa 选项 |
 | `reconfigure`, `reinstall` | 同上并带已有 `instanceId` | `202` job |
 | `enable`, `disable` | `machineUuid`, `instanceId`, `idempotencyKey`, `confirm:true`, 可选 `twoFactorCode` | `202` job |
 | `uninstall` | `machineUuid`, `instanceId`, `previewVersion`, `idempotencyKey`, `confirm:true`, 可选 `twoFactorCode` | `202` job；服务端要求绑定最近 5 分钟内的完整状态核查版本，并重新检查登记状态与资源清单 |
@@ -69,7 +69,7 @@ KNS 原生订阅格式为 `uri`、`mihomo-full`、`mihomo-provider`、`singbox-f
 
 `machineUuids`、`protocols` 的空数组代表不限制；包含机器与排除机器同时配置时先做包含筛选，再排除命中的机器。标签按实例标签做“任一匹配”。地址族筛选作用于 Endpoint 中的字面 IPv4/IPv6 地址；域名会保留，由订阅客户端按自身 DNS 能力连接。排序支持 `name`、`protocol`、`endpoint`、`machine`。
 
-安装类动作默认拒绝。探针必须被管理员显式设为 `deployAllowed:true`，并且危险变更需要 `confirm:true` 和有效 `idempotencyKey`。同一机器共享 OneBox runtime 一次只允许一个变更 job。
+安装类动作默认拒绝。探针必须被管理员显式设为 `deployAllowed:true`，并且危险变更需要 `confirm:true` 和有效 `idempotencyKey`。同一机器上的 OneBox 变更 job 串行执行；共享 sing-box Runtime 与 Tsubasa 独立 Runtime 使用各自的引擎和实例标识，Tsubasa 每机限一个，监听范围必须连续且最多 64 个端口。
 
 `machine.install.check` 不创建依赖或节点；对于没有 OneBox 配置、残留数据或服务文件的全新环境，可直接完成只读核查。已有环境会返回新扫描清单。旧变更任务有明确非负退出码，或有完成时间且明确报告未执行（离线 / 远程控制关闭）时，才会继续扫描；扫描成功后记录 `dispatchReview`。缺少任务编号、结果缺失或读取失败会保留限制并返回具体原因。自动核对不修改旧任务的状态或结果。人工处理使用 `attention.acknowledge`，界面需先展示任务详情和确认含义。
 
@@ -77,7 +77,7 @@ KNS 原生订阅格式为 `uri`、`mihomo-full`、`mihomo-provider`、`singbox-f
 
 ## OneBox 回调与远程核验
 
-适配器从受保护请求文件读取 schema 1 请求；一次性 token 通过 `Authorization: Bearer …` 提交 `/api/kns/report`。回调绑定 `jobId`、`machineUuid`、`runtime.id=onebox-main` 和适配器版本。令牌第一次成功验证后失效；相同 body digest 重试仍返回 204。插件随后查询 `admin:getSpecificTaskResult`，要求 exit code 0 并核对 OneBox `status`。运行时升级还必须匹配 `KNS_RUNTIME_STATUS=` 和 `operationResult`；版本或服务状态不一致时标记 `needs_reconcile`，不会把提交成功当作更新成功。
+适配器从受保护请求文件读取 schema 1 请求；一次性 token 通过 `Authorization: Bearer …` 提交 `/api/kns/report`。回调绑定 `jobId`、`machineUuid`、适配器版本 `1.9.0` 和任务对应 Runtime：普通节点为 `sing-box/onebox-main`，Tsubasa 为 `tsubasa-tun/onebox-tsubasa`。令牌第一次成功验证后失效；相同 body digest 重试仍返回 204。插件随后查询 `admin:getSpecificTaskResult`，要求 exit code 0 并核对 OneBox `status`。运行时升级还必须匹配 `KNS_RUNTIME_STATUS=` 和 `operationResult`；版本或服务状态不一致时标记 `needs_reconcile`，不会把提交成功当作更新成功。
 
 远端 Agent 操作只经 Komari `admin:exec` 执行；结果只取任务编号、退出码和匹配 `KNS_STATUS=`、`KNS_DISCOVERY=` 或 `KNS_RUNTIME_STATUS=` 的脱敏 JSON，不把完整 stdout/stderr 写入状态或审计日志。历史导入先核对最新只读扫描结果，再接收绑定到机器和 job 的一次性 HTTPS 回调；导入资源声明 `owned:false, shared:true`，后端会拒绝其生命周期变更。离线 Agent、远程控制关闭或权限错误要在机器卡片的最近操作查看错误提示。
 
@@ -87,7 +87,8 @@ KNS 原生订阅格式为 `uri`、`mihomo-full`、`mihomo-provider`、`singbox-f
 | --- | --- |
 | `admin_required`, `csrf_origin` | 缺管理员角色或跨站管理请求 |
 | `deployment_not_allowed`, `confirmation_required` | 部署策略未开启或缺少显式确认 |
-| `runtime_busy`, `idempotency_conflict` | 共享 runtime 有待处理任务或幂等键复用于不同配置 |
+| `runtime_busy`, `idempotency_conflict` | 同一探针有待处理的 OneBox 变更任务，或幂等键复用于不同配置 |
+| `tsubasa_instance_limit`, `invalid_port_range`, `invalid_tun_addr`, `sni_selection_failed` | Tsubasa 单机唯一实例、端口范围/TUN 参数无效，或远端 SNI 自动优选失败 |
 | `uninstall_preview_incomplete`, `uninstall_preview_stale`, `uninstall_preview_changed` | 卸载缺少完整资源预览、预览超过五分钟或请求版本不匹配 |
 | `endpoint_missing`, `private_endpoint`, `nat_endpoint_missing`, `nat_mapping_conflict` | 地址缺失、DDNS 未稳定、公网地址策略拒绝或公网 NAT 映射冲突 |
 | `port_conflict`, `invalid_port` | 监听组合不合法或占用 |

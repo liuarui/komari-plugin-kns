@@ -158,7 +158,7 @@ function installContext() {
   const context = vm.createContext({ URL, Set, state: { jobs: [] }, latestServerSnapshot: null });
   vm.runInContext(between("  const protocolCatalog =", "  function selectedProtocolIds("), context);
   vm.runInContext(between("  function formatEndpointHost(", "  function currentInstallNetwork("), context);
-  vm.runInContext(between("  function machineHasUnconfirmedDispatch(", "  function runtimeStateLabel("), context);
+  vm.runInContext(between("  function dispatchReviewCurrent(", "  function runtimeStateLabel("), context);
   return context;
 }
 const machineFixture = (uuid = "a") => ({ uuid, name: uuid, online: true, ipv4: "8.8.8.8", ipv6: "2606:4700:4700::1111", policy: { deployAllowed: true, addressMode: "auto" } });
@@ -215,6 +215,20 @@ test("preflight catches NAT conflicts across machines and equivalent IPv6 spelli
   assert.match(api.installPreflight(state, ["a"], [{ id: "vless", listenPort: 443, externalPort: 30443 }], net).join(), /公网地址/);
 });
 
+test("preflight catches overlapping Tsubasa NAT ranges and range overflow", () => {
+  const api = installContext(); const state = planFixture();
+  const net = { ...networkFixture(), nat: true, endpointHost: "shared.example" };
+  state.instances.push({
+    machineUuid: "other", protocol: "tsubasa",
+    listen: { port: 15300, endPort: 15307, transport: "udp" },
+    nat: { externalPort: 40000, publicHosts: ["shared.example"] },
+  });
+  const overlap = api.installPreflight(state, ["a"], [{ id: "tsubasa", listenPort: 15300, externalPort: 40005, options: { endPort: 15307 } }], net);
+  assert.match(overlap.join(), /公网地址、外部端口 40005/);
+  const overflow = api.installPreflight(state, ["a"], [{ id: "tsubasa", listenPort: 15300, externalPort: 65530, options: { endPort: 15307 } }], net);
+  assert.match(overflow.join(), /不能超过 65535/);
+});
+
 test("preflight blocks missing family, IPv4-only listener, stale machine and active runtime", () => {
   const api = installContext(); const state = planFixture(); const protocol = [{ id: "vless", listenPort: 443 }];
   state.machines[0].policy.addressMode = "ipv6"; state.machines[0].ipv6 = "";
@@ -231,27 +245,39 @@ test("preflight blocks new installs while a remote task needs reconciliation", (
   const api = installContext(); const state = planFixture();
   state.jobs.push({ machineUuid: "a", action: "install", state: "needs_reconcile" });
   const errors = api.installPreflight(state, ["a"], [{ id: "vless", listenPort: 443 }], networkFixture());
-  assert.match(errors.join(), /上一条远程任务仍待核查/);
+  assert.match(errors.join(), /旧任务仍无法确认/);
   state.jobs[0].state = "timed_out";
-  assert.match(api.installPreflight(state, ["a"], [{ id: "vless", listenPort: 443 }], networkFixture()).join(), /上一条远程任务仍待核查/);
+  assert.match(api.installPreflight(state, ["a"], [{ id: "vless", listenPort: 443 }], networkFixture()).join(), /旧任务仍无法确认/);
 });
 
-test("install review skips offline targets while checking online targets", () => {
+test("install review requires a fresh automatic check for every selected target", () => {
   let checked = null; const statuses = [];
+  const checks = new Map([
+    ["online", { phase: "ready", finishedAt: Date.now(), version: "[]" }],
+    ["offline", { phase: "ready", finishedAt: Date.now(), version: "[]" }],
+  ]);
   const context = vm.createContext({
     state: { machines: [{ uuid: "online", online: true }, { uuid: "offline", online: false }] }, latestServerSnapshot: null,
+    installMachineChecks: checks,
     selectedMachineIds: () => ["online", "offline"], currentProtocolFields: () => [], currentInstallNetwork: () => ({}),
+    machineInstallSelectable: (machine) => machine.online === true,
     machineInstallAllowed: (machine) => machine.online === true,
     machineHasUnconfirmedDispatch: () => false,
+    installCheckVersion: () => "v1",
     installPreflight: (_snapshot, ids) => { checked = Array.from(ids); return []; },
     setStatus: (_id, message) => statuses.push(message),
   });
+  vm.runInContext(between("  function installCheckVersion(", "  async function checkInstallMachine("), context);
   vm.runInContext(between("  function showInstallPreflight(", "  function updateConnectionPreview("), context);
-  assert.equal(context.showInstallPreflight(), true);
-  assert.deepEqual(checked, ["online"]);
+  assert.equal(context.showInstallPreflight(), false);
+  assert.equal(checked, null);
+  assert.match(statuses.at(-1), /正在核查或核查已过期/);
   context.state.machines[0].online = false;
   assert.equal(context.showInstallPreflight(), false);
-  assert.match(statuses.at(-1), /都不能安装/);
+  context.state.machines[0].online = true;
+  context.selectedMachineIds = () => ["online"];
+  assert.equal(context.showInstallPreflight(), true);
+  assert.deepEqual(checked, ["online"]);
 });
 
 test("inline results advance only with actual backend job states even without a deployment batch", () => {
@@ -544,31 +570,50 @@ test("subscription tab keeps the profile list and opens a separate editor", () =
 test("reconcile job details offer a check action and info dialogs hide cancel", async () => {
   const asked = [];
   const actions = [];
+  const acknowledged = [];
   const context = vm.createContext({
     state: {
       instances: [{ id: "node", machineUuid: "machine" }],
       machines: [{ uuid: "machine", name: "probe" }],
     },
+    latestServerSnapshot: null,
     draftScopes: new Map(),
     document: { querySelector() { return { querySelector() { return { open: false }; }, scrollIntoView() {}, classList: { add() {}, remove() {} } }; } },
     CSS: { escape: (value) => value },
     instanceAction: async (instance, action) => { actions.push([instance.id, action]); },
     askOperation: async (spec) => { asked.push(spec); return {}; },
+    acknowledgeAttention: async (body) => { acknowledged.push(body); },
     setStatus() {},
     jobNextStep: () => "next",
     renderMachines() {},
     $: () => ({ value: "", checked: false, classList: { contains: () => true } }),
     setTimeout,
   });
+  vm.runInContext(between("  function dispatchReviewCurrent(", "  function machineHasUnconfirmedDispatch("), context);
   vm.runInContext(source.slice(source.indexOf("  function focusMachine(uuid){"), source.indexOf("  function renderJobs(){")), context);
 
-  await context.showJobDetail({ id: "job", instanceId: "node", machineUuid: "machine", state: "needs_reconcile", action: "machine.import" });
+  const job = { id: "job", instanceId: "node", machineUuid: "machine", state: "needs_reconcile", action: "machine.import" };
+  await context.showJobDetail(job);
+  assert.equal(asked[0].confirmLabel, "已核对，确认处理");
+  assert.equal(acknowledged.length, 1);
+  assert.deepEqual(actions, []);
+  job.attentionAcknowledgedAt = "now";
+  job.attentionAcknowledgedState = "needs_reconcile";
+  asked.length = 0;
+  await context.showJobDetail(job);
   assert.equal(asked[0].confirmLabel, "核查该机器");
   assert.equal(asked[0].hideCancel, undefined);
   assert.deepEqual(actions, [["node", "status"]]);
 
-  asked.length = 0; actions.length = 0;
-  await context.showJobDetail({ id: "job2", machineUuid: "machine", state: "timed_out", action: "machine.import" });
+  asked.length = 0; actions.length = 0; acknowledged.length = 0;
+  const timedOut = { id: "job2", machineUuid: "machine", state: "timed_out", action: "machine.import" };
+  await context.showJobDetail(timedOut);
+  assert.equal(asked[0].confirmLabel, "已核对，确认处理");
+  assert.equal(acknowledged.length, 1);
+  timedOut.attentionAcknowledgedAt = "now";
+  timedOut.attentionAcknowledgedState = "timed_out";
+  asked.length = 0;
+  await context.showJobDetail(timedOut);
   assert.equal(asked[0].confirmLabel, "转到该机器");
   assert.deepEqual(actions, []);
 
@@ -599,6 +644,7 @@ test("install wizard defaults to authorized online machines and explains an empt
   assert.match(source, /id="onlyAllowedMachines"[^>]*\bchecked\b/);
   const rows = [];
   const host = { replaceChildren() { rows.length = 0; }, append(...nodes) { rows.push(...nodes); } };
+  const issues = { hidden: true, replaceChildren() {}, append() {} };
   const checkbox = { checked: true };
   const search = { value: "" };
   const context = vm.createContext({
@@ -607,12 +653,18 @@ test("install wizard defaults to authorized online machines and explains an empt
       { uuid: "offline", name: "offline", online: false, policy: { deployAllowed: true } },
       { uuid: "denied", name: "denied", online: true, policy: { deployAllowed: false } },
     ] },
-    $: (id) => id === "installMachines" ? host : id === "onlyAllowedMachines" ? checkbox : search,
-    el: (tag, text, cls) => ({ tag, text, cls, children: [], prepend(...nodes) { this.children.unshift(...nodes); }, append(...nodes) { this.children.push(...nodes); } }),
+    latestServerSnapshot: null,
+    installMachineChecks: new Map(),
+    installPlanRunning: false,
+    selectedMachineIds: () => [],
+    $: (id) => id === "installMachines" ? host : id === "onlyAllowedMachines" ? checkbox : id === "installCheckIssues" ? issues : search,
+    el: (tag, text, cls) => ({ tag, text, cls, children: [], dataset: {}, classList: { add() {}, remove() {} }, prepend(...nodes) { this.children.unshift(...nodes); }, append(...nodes) { this.children.push(...nodes); } }),
     document: { createElement(tag) { return { tag, type: "", value: "", checked: false, disabled: false, dataset: {}, addEventListener() {} }; } },
     installMachineSelection: new Set(),
     draftScopes: new Map(),
     machineHasUnconfirmedDispatch: () => false,
+    installCheckReady: () => false,
+    machineInstallSelectable: (machine) => machine.online === true && !!(machine.policy && machine.policy.deployAllowed),
     machineRegionLabel: (value) => value || "",
     machineInstallBlockReason(machine) { return machine.online !== true ? "机器离线或状态未知。" : machine.policy && machine.policy.deployAllowed ? "" : "此机器尚未授权远程安装。"; },
     machineInstallAllowed(machine) { return machine.online === true && !!(machine.policy && machine.policy.deployAllowed); },
@@ -628,7 +680,7 @@ test("install wizard defaults to authorized online machines and explains an empt
   context.state.machines.forEach((machine) => { machine.online = false; });
   context.renderInstallMachineOptions();
   assert.equal(rows.length, 1);
-  assert.match(rows[0].text, /没有可安装机器/);
+  assert.match(rows[0].text, /当前没有已授权安装的在线机器/);
   checkbox.checked = false;
   search.value = "no-match";
   context.state.machines[0].online = true;
@@ -641,6 +693,7 @@ test("install wizard defaults to authorized online machines and explains an empt
 
 test("attention todos skip resolved import jobs and duplicate reconcile rows", () => {
   const context = vm.createContext({});
+  vm.runInContext(between("  function dispatchReviewCurrent(", "  function machineHasUnconfirmedDispatch("), context);
   vm.runInContext(between("  function attentionJobs(", "  function renderOverview("), context);
   const selected = context.attentionJobs({
     instances: [{ id: "imported", machineUuid: "m", legacyTag: "tag-a" }],
@@ -659,6 +712,7 @@ test("attention todos skip resolved import jobs and duplicate reconcile rows", (
 
 test("acknowledging a task or health incident hides only that occurrence", () => {
   const context = vm.createContext({});
+  vm.runInContext(between("  function dispatchReviewCurrent(", "  function machineHasUnconfirmedDispatch("), context);
   vm.runInContext(between("  function attentionJobs(", "  function renderOverview("), context);
   const snapshot = { instances: [], jobs: [
     { id: "old", action: "install", state: "failed", machineUuid: "m", createdAt: "2026-11-10T00:00:00Z" },
@@ -798,4 +852,21 @@ test("a node's own endpoint draft can be submitted during takeover", async () =>
   context.draftScopes.set("settings:connection", 1);
   await context.importLegacyNode({ uuid: "machine", policy: {}, discoveredAt: new Date().toISOString() }, { tag: "old-tag" }, {});
   assert.equal(sent.length, 1, "a different unsaved draft blocks takeover");
+});
+
+test("admin catalog exposes Tsubasa and leaves TLS SNI blank for automatic selection", () => {
+  const api = installContext();
+  const catalog = vm.runInContext("protocolCatalog", api);
+  const tsubasa = catalog.find((item) => item.id === "tsubasa");
+  assert.ok(tsubasa);
+  assert.equal(tsubasa.transport, "UDP");
+  for (const protocol of ["hysteria2", "trojan", "vmess", "tuic", "anytls"]) {
+    const item = catalog.find((entry) => entry.id === protocol);
+    assert.equal(item.sniOptional, true, protocol + " must allow automatic SNI");
+  }
+  assert.match(source, /data-protocol-look/);
+  assert.match(source, /data-protocol-tun-addr/);
+  assert.match(source, /data-protocol-tsubasa-version/);
+  assert.match(source, /value="tsubasa">Tsubasa 原始链接/);
+  assert.match(source, /\["tsubasa","Tsubasa"\]/);
 });

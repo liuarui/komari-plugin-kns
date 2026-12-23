@@ -2,7 +2,7 @@
 
 ## 运行结构
 
-Komari 插件注册路由和 cron，不在 Komari 主机启动自己的服务。每个远端机器上 KNS 管理一个共享 `onebox-main` sing-box Runtime 和实例清单。KNS 仅通过 `admin:exec` 下发命令，再通过 Agent task result 与 OneBox HTTPS 回调核验。管理页状态读取不会触发机器同步或远端操作；管理员可手动触发旧节点只读扫描，扫描结果中的“纳入管理并加入订阅”按钮用于提交凭据导入。
+Komari 插件注册路由和 cron，不在 Komari 主机启动自己的服务。每个远端机器上 KNS 管理一个共享 `onebox-main` sing-box Runtime 和实例清单；部署 Tsubasa 后还会维护其独立的 `onebox-tsubasa` (`tsubasa-tun`) Runtime。KNS 仅通过 `admin:exec` 下发命令，再通过 Agent task result 与 OneBox HTTPS 回调核验。管理页状态读取不会触发机器同步或远端操作；管理员可手动触发旧节点只读扫描，扫描结果中的“纳入管理并加入订阅”按钮用于提交凭据导入。
 
 ## 定时任务
 
@@ -14,7 +14,7 @@ Komari 插件注册路由和 cron，不在 Komari 主机启动自己的服务。
 | 5 分钟 | TCP/标准 TLS 健康探测，最多同时 5 个实例 |
 | 每日 03:00 | 触发状态保存；实际日备份在首次状态写入时创建 |
 
-健康策略：3 次连续失败标记 `unhealthy`，2 次连续成功标记 `healthy`；中间状态为 `suspect`。Reality 探测只做 TCP，不执行 Reality 握手。UDP/QUIC 只报告 Agent/OneBox listener 状态并标为 `unverified`。
+健康策略：3 次连续失败标记 `unhealthy`，2 次连续成功标记 `healthy`；中间状态为 `suspect`。Reality 探测只做 TCP，不执行 Reality 握手。UDP/QUIC（含 Hysteria2、TUIC 与 Tsubasa）只报告 Agent/OneBox listener 状态并标为 `unverified`。
 
 ## 备份与恢复
 
@@ -37,9 +37,9 @@ Komari 插件注册路由和 cron，不在 Komari 主机启动自己的服务。
 
 ## OneBox 升级、插件更新与卸载
 
-机器卡片的“机器设置与维护”中提供两个独立操作：“更新 OneBox 管理工具”只替换固定 SHA-256 核验过的管理脚本，不改节点配置或重启服务；“升级 sing-box 内核”会影响该机全部节点，短暂重启共享服务，并保持原先 active/inactive 状态。两项都要求机器在线、已授权安装、最近 30 分钟内完成 OneBox 只读扫描、已配置公网 HTTPS 回调且没有同机活动任务。页面显示真实 Agent 任务和回调/版本核验结果；`needs_reconcile` 时先重新核查状态，不要重复升级。
+机器卡片的“机器设置与维护”中提供两个独立操作：“更新 OneBox 管理工具”只替换固定 SHA-256 核验过的管理脚本，不改节点配置或重启服务；“升级 sing-box 内核”会影响该机全部 sing-box 节点，短暂重启共享服务，并保持原先 active/inactive 状态，不会替换独立 Tsubasa 二进制。两项都要求机器在线、已授权安装、最近 30 分钟内完成 OneBox 只读扫描、已配置公网 HTTPS 回调且没有同机活动任务。页面显示真实 Agent 任务和回调/版本核验结果；`needs_reconcile` 时先重新核查状态，不要重复升级。
 
-在设置页点击“检查更新”，发现新版本后可确认安装：KNS 从官方 GitHub Release 下载并核对 SHA-256，浏览器通过 Komari 的插件上传接口安装，插件会短暂重启。存在未完成远程任务时不能更新。若安装结果不明确，在 Komari 插件管理中核对，必要时手动上传发布页 ZIP；旧版本首次升级到支持此功能的版本也需手动上传。保持插件 `short` 不变，数据沿用同一 storage directory。卸载前通过 UI 分别卸载 KNS 管理的实例；此操作不会卸载共享 OneBox 服务。然后导出 state 与 key，再禁用/移除插件。删除插件 storage 会丢失档案、审计、备份以及解密凭据所需 key。
+在设置页点击“检查更新”，发现新版本后可确认安装：KNS 从官方 GitHub Release 下载并核对 SHA-256，浏览器通过 Komari 的插件上传接口安装，插件会短暂重启。存在未完成远程任务时不能更新。若安装结果不明确，在 Komari 插件管理中核对，必要时手动上传发布页 ZIP；旧版本首次升级到支持此功能的版本也需手动上传。保持插件 `short` 不变，数据沿用同一 storage directory。卸载前通过 UI 分别卸载 KNS 管理的实例；共享 sing-box 实例不会卸载共享 OneBox 服务，Tsubasa 实例会移除其独占的 `onebox-tsubasa` 服务、配置、状态和端口记录。然后导出 state 与 key，再禁用/移除插件。删除插件 storage 会丢失档案、审计、备份以及兼容旧密文所需 key。
 
 KNS 1.0.15 首次启动时会将已有实例名称一次性规范为“国旗国家-机器名-协议-端口”，并让订阅输出使用该名称。地区按机器公网 IP 查询，查询失败时使用“🌐未知地区”。之后新建且名称留空的节点沿用相同规则；管理员仍可在节点卡片中手动重命名。
 
@@ -47,6 +47,7 @@ KNS 1.0.15 首次启动时会将已有实例名称一次性规范为“国旗国
 
 - 最多 5 个健康/地址 TCP 探测并发，这些网络探测运行在 Komari 服务器，不会在目标 LXC 启动对应进程。KNS 对同一探针的 OneBox 远程任务（含状态核查、发现、导入、节点配置及 OneBox 管理脚本/内核升级）串行；任务未完成时后续请求返回 `runtime_busy`。
 - OneBox 不以固定 MiB 门槛预先拒绝内存操作；任务会实际执行，系统返回的失败或退出码会显示在操作记录中。SNI 自动扫描仍按 RAM 余量调节并发，无法启动扫描时使用预设 SNI。PID 额度仍按操作预检：只读发现/列表至少 3 个可见 PID，旧节点导入至少 5 个，安装、节点变更、启停、接管、卸载、OneBox 脚本/内核升级及首次初始化至少 8 个。Linux cgroup 的 `pids.current` 统计内核 task，包含线程；例如 `pids.max=20` 时，Agent、sing-box 及其他容器进程/线程已占用的名额都要从 20 中扣除。PID 余量是启动前采样，不能为任务预留名额，也无法控制其他进程抢占或检测未暴露给容器的宿主机限制；20–30 的总额度不等于保证可安装。
+- Tsubasa 每台机器只允许一个实例，监听范围最多连续 64 个端口；部署前 OneBox 检查 Linux TUN、`CAP_NET_ADMIN`、`CAP_NET_RAW`、转发和防火墙/NAT 能力。KNS 不增加常驻进程，远端只运行被选中的 Tsubasa 服务；Alpine OpenRC 与具备这些能力的 LXC 可使用。
 - 安装向导一次最多选择 10 台机器。多协议会按顺序提交，并等待当前协议所有机器通过真实任务核验后再继续；此多协议计划由当前页面串行驱动，页面关闭或离开后尚未提交的协议不会自动续跑。机器页可逐台或批量只读扫描旧版节点，也可一键扫描在线且未标记为“不纳管”的机器并顺序接管受支持节点。批量接管按机器地址策略及监听端口生成订阅；NAT 外部端口需事先单独处理，关闭页面后未提交的任务不会继续。所有远程命令派发前重新检查在线状态，无法确认在线时不发送；连接仍可能在检查后断开。
 - 管理 API 写请求接受同源浏览器 Origin、与管理员配置的 HTTPS 公网 URL Origin 完全匹配的请求，或 HTTPS 请求中浏览器标记为 `Sec-Fetch-Site: same-origin` 的请求，以兼容反向代理改写上游 Host；插件不信任任意客户端提供的 `X-Forwarded-Host`。跨站 Origin 仍会拒绝。在线状态经 Komari `common:getNodesLatestStatus` RPC 与客户端基础记录合并。
 - 外部 SubConverter 默认关闭，须显式配置受信 HTTPS `/sub` 地址才能生成转换链接；不支持 HTTP（包括内网）。已有 HTTP 配置也不会生成转换链接。清空地址并保存可关闭转换，KNS 原生订阅不受影响。

@@ -13,11 +13,11 @@ const PLUGIN_VERSION = require("../komari-plugin.json").version;
 const API = "/api/kns";
 const LEGACY_API = "/api/onebox-bridge";
 const SOURCE_URL = "https://github.com/liuarui/komari-plugin-kns/tree/v" + PLUGIN_VERSION;
-const INSTALLER_URL = "https://raw.githubusercontent.com/liuarui/onebox/v1.0.11/install.sh";
-const INSTALLER_SHA256 = "e0eb2f7a9b60fa508aa4fc07fa0b4eb36c72363340b3662f4f962777faaab67a";
-const ONEBOX_SCRIPT_VERSION = "1.0.11";
-const ONEBOX_ADAPTER_VERSION = "1.8.0";
-const SUBSCRIPTION_RULES_VERSION = "kns-subscription-v6";
+const INSTALLER_URL = "https://raw.githubusercontent.com/liuarui/onebox/v1.0.16/install.sh";
+const INSTALLER_SHA256 = "90d8509c46c39fc2f41873b935d34f967c8103915eaa883226defbb813431c53";
+const ONEBOX_SCRIPT_VERSION = "1.0.16";
+const ONEBOX_ADAPTER_VERSION = "1.9.0";
+const SUBSCRIPTION_RULES_VERSION = "kns-subscription-v7";
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 const PROTOCOLS = {
@@ -28,8 +28,9 @@ const PROTOCOLS = {
   hysteria2: { transport: "udp", security: "tls" },
   tuic: { transport: "udp", security: "tls" },
   anytls: { transport: "tcp", security: "tls" },
+  tsubasa: { transport: "udp", security: "quic", runtimeId: "onebox-tsubasa", runtimeEngine: "tsubasa-tun" },
 };
-const FORMATS = new Set(["uri", "mihomo-full", "mihomo-provider", "singbox-full", "singbox-outbounds", "loon", "surge", "surfboard", "quanx", "quan", "shadowrocket", "stash", "mellow", "v2rayn", "v2rayng", "ss", "sssub", "ssd", "trojan", "vless", "hysteria2"]);
+const FORMATS = new Set(["uri", "tsubasa", "mihomo-full", "mihomo-provider", "singbox-full", "singbox-outbounds", "loon", "surge", "surfboard", "quanx", "quan", "shadowrocket", "stash", "mellow", "v2rayn", "v2rayng", "ss", "sssub", "ssd", "trojan", "vless", "hysteria2"]);
 const CONVERTER_TARGETS = new Set(["clash", "clashr", "surge", "quan", "quanx", "loon", "surfboard", "stash", "mellow", "singbox", "ss", "ssd", "ssr", "sssub", "v2ray", "v2rayn", "v2rayng", "shadowrocket", "trojan", "vless", "hysteria2", "mixed"]);
 const CONVERTER_RULE_PRESETS = Object.freeze({
   "acl4ssr-mini": "config/ACL4SSR_Online_Mini.ini",
@@ -80,6 +81,44 @@ function fail(code, message, status) {
   error.code = code;
   error.status = status || 400;
   throw error;
+}
+
+function runtimeForProtocol(protocol) {
+  const definition = PROTOCOLS[String(protocol || "").toLowerCase()];
+  return definition && definition.runtimeId
+    ? { id: definition.runtimeId, engine: definition.runtimeEngine || "tsubasa-tun" }
+    : { id: "onebox-main", engine: "sing-box" };
+}
+
+function runtimeIdForProtocol(protocol) { return runtimeForProtocol(protocol).id; }
+function runtimeEngineForProtocol(protocol) { return runtimeForProtocol(protocol).engine; }
+function listenEndPort(listen) { return Number(listen && listen.endPort || listen && listen.port || 0); }
+function portRangesOverlap(leftStart, leftEnd, rightStart, rightEnd) {
+  return Math.max(Number(leftStart), Number(rightStart)) <= Math.min(Number(leftEnd), Number(rightEnd));
+}
+function externalRangeEnd(externalPort, listenPort, endPort) {
+  return Number(externalPort) + Math.max(0, Number(endPort || listenPort) - Number(listenPort));
+}
+function validateExternalRange(externalPort, listenPort, endPort) {
+  const start = validatePort(externalPort);
+  const end = externalRangeEnd(start, listenPort, endPort);
+  if (!Number.isInteger(end) || end > 65535) fail("invalid_port", "NAT 外部端口范围不能超过 65535。", 400);
+  return end;
+}
+function activeJobForMachineRuntime(state, machineUuid, runtimeId) {
+  return (state.jobs || []).find((job) => job.machineUuid === machineUuid && (!runtimeId || (job.runtimeId || "onebox-main") === runtimeId) && ["authorized", "dispatched", "running", "verifying"].includes(job.state));
+}
+function tsubasaInstanceConflict(state, machineUuid, ignoreId) {
+  return (state.instances || []).some((instance) => instance.machineUuid === machineUuid && instance.protocol === "tsubasa" && instance.id !== ignoreId && !instance.deletedAt);
+}
+function protocolAllowedOnMachine(state, machineUuid, protocol, ignoreId, allowTag) {
+  if (protocol === "tsubasa" && tsubasaInstanceConflict(state, machineUuid, ignoreId)) fail("tsubasa_instance_limit", "每台机器只能运行一个受管 Tsubasa 节点；请编辑、重装或删除现有节点。", 409);
+  if (protocol !== "tsubasa") return;
+  const machine = (state.machines || []).find((item) => item.uuid === machineUuid);
+  const scannedAt = Date.parse(machine && machine.discoveredAt || "");
+  if (!machine || !Number.isFinite(scannedAt) || Date.now() - scannedAt > 5 * 60 * 1000) return;
+  const external = (machine.discoveredNodes || []).find((node) => node.protocol === "tsubasa" && node.tag !== "kns-" + ignoreId && node.tag !== allowTag);
+  if (external) fail("tsubasa_instance_limit", "机器上已有 Tsubasa 节点；请先扫描并接管现有节点，不能并行创建第二个。", 409);
 }
 
 function parseSemver(value) {
@@ -778,7 +817,7 @@ function normalizeDefaultNode(body, current) {
   return { protocol, listenPort, listenAddress, sniMode: "preferred", version: Math.max(1, Number(existing.version) || 1), updatedAt: existing.updatedAt || "" };
 }
 
-const NODE_PROTOCOL_LABELS = { vless: "VLESS", hysteria2: "Hysteria2", trojan: "Trojan", vmess: "VMess", shadowsocks: "Shadowsocks", tuic: "TUIC", anytls: "AnyTLS" };
+const NODE_PROTOCOL_LABELS = { vless: "VLESS", hysteria2: "Hysteria2", trojan: "Trojan", vmess: "VMess", shadowsocks: "Shadowsocks", tuic: "TUIC", anytls: "AnyTLS", tsubasa: "Tsubasa" };
 
 function countryFlag(countryCode) {
   const code = String(countryCode || "").trim().toUpperCase();
@@ -940,7 +979,7 @@ async function startAutoProvision(machineUuid) {
     machine.autoProvision = Object.assign({}, machine.autoProvision, { state: "succeeded", instanceId, updatedAt: now(), message: "默认节点已存在。" });
     save(state); return;
   }
-  const conflictingJob = state.jobs.find((job) => job.machineUuid === machine.uuid && job.runtimeId === "onebox-main" && ["authorized", "dispatched", "running", "verifying"].includes(job.state));
+  const conflictingJob = activeJobForMachineRuntime(state, machine.uuid);
   if (conflictingJob || unconfirmedDispatch(state, machine.uuid)) return;
 
   const validated = validateProtocolSettings({ protocol: template.protocol, listenPort: template.listenPort, listenAddress: template.listenAddress, options: { security: "reality" } });
@@ -986,8 +1025,18 @@ function safeMachine(machine) {
      observedAddress: machine.observedAddress || "", addressCandidate: machine.addressCandidate || "", policy: Object.assign({}, machine.policy || {}, { managementTags: Array.isArray(machine.policy && machine.policy.managementTags) ? Array.from(new Set(machine.policy.managementTags.map((tag) => safeText(tag, 32)).filter(Boolean))).slice(0, 30) : [] }),
     discoveredAt: machine.discoveredAt || "", discoveredNodes: Array.isArray(machine.discoveredNodes) ? machine.discoveredNodes.map((node) => ({
       tag: safeText(node.tag || "", 128), protocol: safeText(node.protocol || "unknown", 32),
-      listen: { port: Number(node.listen && node.listen.port) || 0, address: safeText(node.listen && node.listen.address || "", 64), transport: safeText(node.listen && node.listen.transport || "unknown", 16) },
-      managed: node.managed === true, importable: node.importable === true, options: { security: safeText(node.options && node.options.security || "", 32), sni: safeText(node.options && node.options.sni || "", 253), method: safeText(node.options && node.options.method || "", 64) },
+      listen: { port: Number(node.listen && node.listen.port) || 0, endPort: Number(node.listen && node.listen.endPort || node.listen && node.listen.port) || 0, address: safeText(node.listen && node.listen.address || "", 64), transport: safeText(node.listen && node.listen.transport || "unknown", 16) },
+      managed: node.managed === true, importable: node.importable === true, options: {
+        security: safeText(node.options && node.options.security || "", 32),
+        sni: safeText(node.options && node.options.sni || "", 253),
+        method: safeText(node.options && node.options.method || "", 64),
+        ...(node.protocol === "tsubasa" ? {
+          look: safeText(node.options && node.options.look || "", 16),
+          transport: safeText(node.options && node.options.transport || "", 16),
+          tunAddr: safeText(node.options && node.options.tunAddr || "", 100),
+          tsubasaVersion: safeText(node.options && node.options.tsubasaVersion || "", 40),
+        } : {}),
+      },
       reason: safeText(node.reason || "", 64),
     })) : [],
     runtimeStatus: machine.runtimeStatus ? deepClone(machine.runtimeStatus) : null,
@@ -1157,19 +1206,50 @@ function endpointConfigFingerprint(machine, instance, endpoint) {
   });
 }
 
+function tsubasaVersionSupported(value) {
+  const version = String(value || "").replace(/^v/, "");
+  const match = /^(\d+)\.(\d+)(?:\.\d+)?(?:[-.][A-Za-z0-9.-]+)?$/.exec(version);
+  if (!match || version.length > 40) return false;
+  if (Number(match[1]) !== 310) return Number(match[1]) > 310;
+  return Number(match[2]) >= 34;
+}
+
+function validTunAddr(value) {
+  const raw = String(value || "").trim();
+  if (!raw || raw.length > 100 || raw.split(",").length > 2) return false;
+  const [v4, v6] = raw.split(",");
+  const net = require("net");
+  const validCidr = (cidr, family, minPrefix, maxPrefix) => {
+    if (!cidr || !cidr.includes("/")) return false;
+    const parts = cidr.split("/");
+    if (parts.length !== 2 || !/^\d+$/.test(parts[1])) return false;
+    const prefix = Number(parts[1]);
+    return prefix >= minPrefix && prefix <= maxPrefix && net.isIP(parts[0]) === family;
+  };
+  if (!validCidr(v4, 4, 8, 29)) return false;
+  return !v6 || validCidr(v6, 6, 1, 128);
+}
+
+function isCloudflareHost(host) {
+  const normalized = String(host || "").toLowerCase().replace(/\.$/, "");
+  return normalized === "cloudflare.com" || normalized.endsWith(".cloudflare.com");
+}
+
 function validateProtocolSettings(body) {
   const protocol = String(body.protocol || "").toLowerCase();
   const definition = PROTOCOLS[protocol];
   if (!definition) fail("unsupported_protocol", "不支持的协议。", 400);
   const port = Number(body.listenPort || body.port);
   if (!Number.isInteger(port) || port < 1 || port > 65535) fail("invalid_port", "监听端口必须在 1–65535 之间。", 400);
-  const options = body.options && typeof body.options === "object" ? body.options : {};
-  const allowedOptions = new Set(["security", "sni", "method", "alpn", "allowInsecure", "flow", "fingerprint", "spiderX", "handshakeServer", "handshakePort", "upMbps", "downMbps", "obfs", "obfsPassword", "alterId", "cipher", "congestionControl", "udpRelayMode"]);
+  const options = body.options && typeof body.options === "object" && !Array.isArray(body.options) ? body.options : {};
+  const allowedOptions = new Set(["security", "sni", "method", "alpn", "allowInsecure", "flow", "fingerprint", "spiderX", "handshakeServer", "handshakePort", "upMbps", "downMbps", "obfs", "obfsPassword", "alterId", "cipher", "congestionControl", "udpRelayMode", "endPort", "transport", "look", "tunAddr", "tsubasaVersion"]);
   if (Object.keys(options).some((key) => !allowedOptions.has(key))) fail("invalid_options", "存在 OneBox 不支持的选项。", 400);
+  const tsubasaOnly = ["endPort", "transport", "look", "tunAddr", "tsubasaVersion"];
+  if (protocol !== "tsubasa" && tsubasaOnly.some((key) => options[key] != null)) fail("invalid_options", "Tsubasa 专属选项不能用于其他协议。", 400);
   const sni = options.sni ? validHostname(options.sni) : "";
   if (options.sni && !sni) fail("invalid_sni", "SNI 必须是域名。", 400);
-  if (["trojan", "vmess", "hysteria2", "tuic", "anytls"].includes(protocol) && !sni) fail("sni_required", "该协议需要配置 TLS SNI。", 400);
   if (protocol === "vless" && options.security !== "reality") fail("security_required", "当前 OneBox 适配器要求 VLESS 使用 Reality。", 400);
+  if (protocol === "tsubasa" && sni && isCloudflareHost(sni)) fail("invalid_sni", "Tsubasa 禁止使用 cloudflare.com 及其子域名作为 SNI。", 400);
   if (protocol === "shadowsocks" && options.method && !["aes-128-gcm", "aes-256-gcm", "chacha20-ietf-poly1305", "2022-blake3-aes-128-gcm", "2022-blake3-aes-256-gcm", "2022-blake3-chacha20-poly1305"].includes(String(options.method))) fail("invalid_method", "Shadowsocks 加密方法不受当前 OneBox 适配器支持。", 400);
   if (protocol === "shadowsocks" && !options.method) fail("method_required", "Shadowsocks 需要指定加密方法。", 400);
   if (options.alpn != null) {
@@ -1193,15 +1273,37 @@ function validateProtocolSettings(body) {
   if (options.udpRelayMode != null && !["native", "quic"].includes(String(options.udpRelayMode))) fail("invalid_udp_relay", "TUIC udpRelayMode 不受支持。", 400);
   const listenAddress = String(body.listenAddress || "::");
   if (!["::", "0.0.0.0", "127.0.0.1", "::1"].includes(listenAddress)) fail("invalid_listen_address", "监听地址只允许 ::、0.0.0.0、127.0.0.1 或 ::1。", 400);
+  if (protocol === "tsubasa") {
+    if (!["::", "0.0.0.0"].includes(listenAddress)) fail("invalid_listen_address", "Tsubasa 必须监听 :: 或 0.0.0.0。", 400);
+    const look = String(options.look || "quic").toLowerCase();
+    if (!["quic", "off"].includes(look)) fail("invalid_look", "Tsubasa look 只支持 quic 或 off。", 400);
+    const transportOption = String(options.transport || "udp").toLowerCase();
+    if (!["udp", "auto"].includes(transportOption)) fail("invalid_transport", "Tsubasa transport 只支持 udp 或 auto。", 400);
+    const endPort = options.endPort == null || options.endPort === "" ? port : Number(options.endPort);
+    if (!Number.isInteger(endPort) || endPort < port || endPort > 65535 || endPort - port + 1 > 64) fail("invalid_port_range", "Tsubasa 端口范围必须连续且最多 64 个端口。", 400);
+    const tunAddr = String(options.tunAddr || "10.9.0.1/24").trim();
+    if (!validTunAddr(tunAddr)) fail("invalid_tun_addr", "Tsubasa TUN 地址必须是有效的 IPv4 CIDR，可选第二个 IPv6 CIDR。", 400);
+    const tsubasaVersion = String(options.tsubasaVersion || "310.34").replace(/^v/, "");
+    if (!tsubasaVersionSupported(tsubasaVersion)) fail("invalid_tsubasa_version", "Tsubasa 版本须为 310.34 或更新版本。", 400);
+    if (look === "off" && sni) fail("invalid_sni", "Tsubasa look=off 时不使用 SNI。", 400);
+    const security = look === "quic" ? "quic" : "none";
+    if (options.security && !["quic", "none"].includes(String(options.security))) fail("invalid_security", "Tsubasa security 只支持 quic 或 none。", 400);
+    if (options.security && String(options.security) !== security) fail("invalid_security", "Tsubasa security 与 look 不匹配。", 400);
+    return {
+      protocol, port, transport: definition.transport, listenAddress,
+      options: Object.assign({}, options, { sni, security, look, transport: transportOption, endPort, tunAddr, tsubasaVersion }),
+    };
+  }
   return { protocol, port, transport: definition.transport, options: Object.assign({}, options, { sni }), listenAddress };
 }
 
-function portConflicts(state, machineUuid, port, transport, ignoreId, listenAddress) {
+function portConflicts(state, machineUuid, port, transport, ignoreId, listenAddress, endPort, ignoreTags) {
   const wantsTcp = transport === "tcp" || transport === "tcp+udp";
   const wantsUdp = transport === "udp" || transport === "tcp+udp";
+  const rangeEnd = Number(endPort || port);
   const address = listenAddress || "::";
   const conflicts = (listen) => {
-    if (Number(listen.port) !== port) return false;
+    if (!portRangesOverlap(port, rangeEnd, listen.port, listenEndPort(listen))) return false;
     const existingAddress = listen.address || "::";
     const overlapsAddress = existingAddress === address || ["::", "0.0.0.0"].includes(existingAddress) || ["::", "0.0.0.0"].includes(address);
     if (!overlapsAddress) return false;
@@ -1213,15 +1315,21 @@ function portConflicts(state, machineUuid, port, transport, ignoreId, listenAddr
   const scannedAt = Date.parse(machine && machine.discoveredAt || "");
   if (!Number.isFinite(scannedAt) || scannedAt > Date.now() || Date.now() - scannedAt > 5 * 60 * 1000) return false;
   const ignored = state.instances.find((item) => item.id === ignoreId && item.machineUuid === machineUuid);
-  return (machine.discoveredNodes || []).some((node) => node.tag !== "kns-" + ignoreId && (!ignored || node.tag !== ignored.oneboxTag && node.tag !== ignored.legacyTag) && conflicts(node.listen || {}));
+  const ignoredTags = new Set(Array.isArray(ignoreTags) ? ignoreTags : []);
+  return (machine.discoveredNodes || []).some((node) => node.tag !== "kns-" + ignoreId && !ignoredTags.has(node.tag) && (!ignored || node.tag !== ignored.oneboxTag && node.tag !== ignored.legacyTag) && conflicts(node.listen || {}));
 }
 
-function natMappingConflicts(state, externalPort, transport, publicHosts, ignoreId) {
+function natMappingConflicts(state, externalPort, transport, publicHosts, ignoreId, externalEndPort) {
   const wantsTcp = transport === "tcp" || transport === "tcp+udp";
   const wantsUdp = transport === "udp" || transport === "tcp+udp";
   const hosts = new Set((publicHosts || []).map((host) => String(host || "").trim().toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "")).filter(Boolean));
+  const start = Number(externalPort);
+  const end = Number(externalEndPort || externalPort);
   return state.instances.some((instance) => {
-    if (instance.id === ignoreId || instance.deletedAt || Number(instance.nat && instance.nat.externalPort) !== Number(externalPort)) return false;
+    if (instance.id === ignoreId || instance.deletedAt || !instance.nat || !instance.nat.externalPort) return false;
+    const existingStart = Number(instance.nat.externalPort);
+    const existingEnd = externalRangeEnd(existingStart, Number(instance.listen && instance.listen.port || 0), listenEndPort(instance.listen));
+    if (!portRangesOverlap(start, end, existingStart, existingEnd)) return false;
     const existingTransport = (instance.listen || {}).transport || "tcp";
     if (!((wantsTcp && (existingTransport === "tcp" || existingTransport === "tcp+udp")) || (wantsUdp && (existingTransport === "udp" || existingTransport === "tcp+udp")))) return false;
     const existingHosts = (instance.nat && instance.nat.publicHosts) || [instance.nat && instance.nat.publicHost, instance.endpoint && instance.endpoint.host].filter(Boolean);
@@ -1240,11 +1348,13 @@ function markNatMappingConflict(state, instance, endpoint) {
   const current = instance.nat.mappingConflict;
   const publicHosts = endpointPublicHosts(endpoint);
   const sameConflict = current && Number(current.externalPort) === Number(instance.nat.externalPort)
+    && Number(current.externalEndPort || current.externalPort) === externalRangeEnd(instance.nat.externalPort, Number(instance.listen && instance.listen.port || 0), listenEndPort(instance.listen))
     && JSON.stringify((current.publicHosts || []).slice().sort()) === JSON.stringify(publicHosts.slice().sort());
   if (sameConflict) return false;
   instance.nat.mappingConflict = {
     detectedAt: current && current.detectedAt || now(),
     externalPort: Number(instance.nat.externalPort),
+    externalEndPort: externalRangeEnd(instance.nat.externalPort, Number(instance.listen && instance.listen.port || 0), listenEndPort(instance.listen)),
     publicHosts,
   };
   instance.updatedAt = now();
@@ -1278,12 +1388,15 @@ function makeRemoteCommand(state, job, instance) {
   const callbackUrl = state.settings.publicBaseUrl.replace(/\/$/, "") + API + "/report";
   const runtimeUpgrade = ["runtime.script.update", "runtime.kernel.update"].includes(job.action);
   const remoteAction = job.action === "machine.import" ? "claim" : job.action === "runtime.script.update" ? "update-script" : job.action === "runtime.kernel.update" ? "update-kernel" : job.action;
+  const protocol = instance && instance.protocol || job.protocol || "";
+  const runtimeId = runtimeUpgrade ? "onebox-main" : (job.runtimeId || instance && instance.runtimeId || runtimeIdForProtocol(protocol));
+  const runtimeEngine = runtimeUpgrade ? "sing-box" : runtimeEngineForProtocol(protocol);
   const request = {
     schema: 1,
     jobId: job.id,
     machineUuid: job.machineUuid,
     action: remoteAction,
-    runtime: { engine: "sing-box", id: job.runtimeId || (instance && instance.runtimeId) || "onebox-main" },
+    runtime: { engine: runtimeEngine, id: runtimeId },
     instance: runtimeUpgrade ? null : {
       id: instance.id,
       protocol: instance.protocol,
@@ -1486,19 +1599,32 @@ function validateDiscovery(job, result) {
   const allowedTransports = new Set(["tcp", "udp", "tcp+udp", "ws"]);
   return result.instances.slice(0, 200).filter((node) => node && typeof node.tag === "string" && node.tag.length > 0 && node.tag.length <= 128 && node.listen && Number.isInteger(Number(node.listen.port)) && Number(node.listen.port) >= 0 && Number(node.listen.port) <= 65535 && typeof node.protocol === "string").map((node) => ({
     tag: safeText(node.tag, 128), protocol: safeText(node.protocol, 32),
-    listen: { port: Number(node.listen.port), address: safeText(node.listen.address || "", 64), transport: allowedTransports.has(node.listen.transport) ? node.listen.transport : "unknown" },
+    listen: { port: Number(node.listen.port), endPort: Number(node.listen.endPort || node.listen.port), address: safeText(node.listen.address || "", 64), transport: allowedTransports.has(node.listen.transport) ? node.listen.transport : "unknown" },
     managed: node.managed === true, importable: node.importable === true,
-    options: { security: safeText(node.options && node.options.security || "", 32), sni: safeText(node.options && node.options.sni || "", 253), method: safeText(node.options && node.options.method || "", 64) },
+    options: {
+      security: safeText(node.options && node.options.security || "", 32),
+      sni: safeText(node.options && node.options.sni || "", 253),
+      method: safeText(node.options && node.options.method || "", 64),
+      ...(node.protocol === "tsubasa" ? {
+        look: safeText(node.options && node.options.look || "", 16),
+        transport: safeText(node.options && node.options.transport || "", 16),
+        tunAddr: safeText(node.options && node.options.tunAddr || "", 100),
+        tsubasaVersion: safeText(node.options && node.options.tsubasaVersion || "", 40),
+      } : {}),
+    },
     reason: safeText(node.reason || "", 64),
   }));
 }
 
 function checkRemoteStatus(job, status) {
-  if (!status || status.schema !== 1 || !status.runtime || status.runtime.engine !== "sing-box") return false;
+  if (!status || status.schema !== 1 || !status.runtime) return false;
   if (job.action === "uninstall") {
     const missing = Array.isArray(status.instances) && status.instances.find((item) => item.id === job.instanceId);
     return !!missing && missing.installed === false;
   }
+  if (!["sing-box", "tsubasa-tun"].includes(status.runtime.engine)) return false;
+  if (job.protocol && status.runtime.engine !== runtimeEngineForProtocol(job.protocol)) return false;
+  if ((status.runtime.id || "onebox-main") !== runtimeIdForProtocol(job.protocol || "vless")) return false;
   const instance = status.instance;
   if (!instance || instance.id !== job.instanceId || instance.machineUuid !== job.machineUuid) return false;
   if (job.action === "disable") return instance.installed === true && instance.enabled === false;
@@ -1506,8 +1632,9 @@ function checkRemoteStatus(job, status) {
 }
 
 function validateCallbackInstance(job, body) {
-  if (!body || body.schema !== 1 || body.status !== "succeeded" || !body.runtime || body.runtime.engine !== "sing-box" || !Array.isArray(body.instances) || body.artifactVersion !== ONEBOX_ADAPTER_VERSION) fail("invalid_callback", "回调结构、适配器版本或状态不符合 KNS schema 1。", 400);
-  if (body.jobId !== job.id || body.machineUuid !== job.machineUuid || body.runtime.id !== "onebox-main") fail("callback_mismatch", "回调与任务目标不匹配。", 400);
+  const expectedRuntime = runtimeForProtocol(job.protocol || "vless");
+  if (!body || body.schema !== 1 || body.status !== "succeeded" || !body.runtime || body.runtime.engine !== expectedRuntime.engine || !Array.isArray(body.instances) || body.artifactVersion !== ONEBOX_ADAPTER_VERSION) fail("invalid_callback", "回调结构、适配器版本或状态不符合 KNS schema 1。", 400);
+  if (body.jobId !== job.id || body.machineUuid !== job.machineUuid || body.runtime.id !== expectedRuntime.id) fail("callback_mismatch", "回调与任务目标不匹配。", 400);
   if (job.action === "uninstall") {
     if (body.instances.length !== 0) fail("invalid_callback", "卸载回调必须返回空实例数组。", 400);
     return null;
@@ -1519,10 +1646,20 @@ function validateCallbackInstance(job, body) {
   if (!credential || typeof credential !== "object" || Array.isArray(credential)) fail("invalid_callback", "回调缺少协议凭据。", 400);
   const secretString = (value) => typeof value === "string" && value.length > 0 && value.length <= 4096;
   if (["vless", "vmess"].includes(node.protocol) && (credential.type !== "uuid" || !UUID_RE.test(String(credential.value || "")))) fail("invalid_callback", "回调 UUID 凭据无效。", 400);
-  if (["trojan", "hysteria2", "anytls"].includes(node.protocol) && (credential.type !== "password" || !secretString(credential.value))) fail("invalid_callback", "回调密码凭据无效。", 400);
+  if (["trojan", "hysteria2", "anytls", "tsubasa"].includes(node.protocol) && (credential.type !== "password" || !secretString(credential.value))) fail("invalid_callback", "回调密码凭据无效。", 400);
   if (node.protocol === "shadowsocks" && (credential.type !== "shadowsocks" || !secretString(credential.value) || !["aes-128-gcm", "aes-256-gcm", "chacha20-ietf-poly1305", "2022-blake3-aes-128-gcm", "2022-blake3-aes-256-gcm", "2022-blake3-chacha20-poly1305"].includes(String(credential.method || "")))) fail("invalid_callback", "回调 Shadowsocks 凭据无效。", 400);
   if (node.protocol === "tuic" && (credential.type !== "uuid_password" || !UUID_RE.test(String(credential.uuid || "")) || !secretString(credential.password))) fail("invalid_callback", "回调 TUIC 凭据无效。", 400);
-  if (node.protocol !== "shadowsocks") {
+  if (node.protocol === "tsubasa") {
+    const tsubasa = node.tsubasa || {};
+    if (!Number.isInteger(Number(node.listen.endPort)) || Number(node.listen.endPort) < Number(node.listen.port) || Number(node.listen.endPort) - Number(node.listen.port) + 1 > 64) fail("invalid_callback", "回调 Tsubasa 端口范围无效。", 400);
+    if (Number(node.listen.endPort) !== Number(job.options && job.options.endPort || job.listenPort)) fail("callback_mismatch", "回调 Tsubasa 端口范围与任务不匹配。", 400);
+    if (Number(tsubasa.port) !== Number(node.listen.port) || Number(tsubasa.endPort) !== Number(node.listen.endPort)) fail("invalid_callback", "回调 Tsubasa 监听参数无效。", 400);
+    if (!["udp", "auto"].includes(tsubasa.transport) || !["quic", "off"].includes(tsubasa.look) || !validTunAddr(tsubasa.tunAddr) || !tsubasaVersionSupported(tsubasa.version)) fail("invalid_callback", "回调 Tsubasa 选项无效。", 400);
+    const expectedSecurity = tsubasa.look === "quic" ? "quic" : "none";
+    if ((node.tls || {}).security !== expectedSecurity) fail("invalid_callback", "回调 Tsubasa 安全参数无效。", 400);
+    if (tsubasa.look === "quic" && (!validHostname(tsubasa.sni) || isCloudflareHost(tsubasa.sni))) fail("invalid_callback", "回调 Tsubasa SNI 无效。", 400);
+    if (tsubasa.look === "off" && tsubasa.sni) fail("invalid_callback", "Tsubasa look=off 回调不应包含 SNI。", 400);
+  } else if (node.protocol !== "shadowsocks") {
     const tls = node.tls || {};
     const expectedSecurity = node.protocol === "vless" ? "reality" : "tls";
     if (tls.security !== expectedSecurity || !validHostname(tls.sni)) fail("invalid_callback", "回调 TLS 安全参数或 SNI 无效。", 400);
@@ -1532,7 +1669,7 @@ function validateCallbackInstance(job, body) {
   }
   if (job.action === "machine.import") {
     const expectedTag = "kns-" + job.instanceId;
-    if (node.legacyTag !== job.legacyTag || node.tag !== expectedTag || !Array.isArray(node.resources) || node.resources.length !== 1 || node.resources[0].type !== "oneboxInbound" || node.resources[0].id !== expectedTag || node.resources[0].owned !== true || node.resources[0].shared !== false) fail("invalid_callback", "旧节点接管回调的 tag 或资源归属无效。", 400);
+    if (node.legacyTag !== job.legacyTag || node.tag !== expectedTag || !Array.isArray(node.resources) || !node.resources.length || !node.resources.some((resource) => resource && resource.type === "oneboxInbound" && resource.id === expectedTag && resource.owned === true && resource.shared === false) || !node.resources.every((resource) => resource && resource.owned === true && resource.shared === false)) fail("invalid_callback", "旧节点接管回调的 tag 或资源归属无效。", 400);
   } else if (!Array.isArray(node.resources) || !node.resources.length || !node.resources.every((resource) => resource && resource.owned === true && resource.shared === false)) fail("invalid_callback", "回调资源所有权声明无效。", 400);
   if (!ID_RE.test(node.id) || !PROTOCOLS[node.protocol]) fail("invalid_callback", "回调实例标识或协议无效。", 400);
   return node;
@@ -1560,8 +1697,8 @@ function ensureInstance(state, job, callbackInstance) {
     }
     const runtime = state.runtimes.find((item) => item.machineUuid === job.machineUuid && item.id === (job.runtimeId || "onebox-main"));
     if (runtime) {
-      runtime.references = state.instances.filter((item) => item.machineUuid === job.machineUuid && item.runtimeId === runtime.id && !item.deletedAt).length;
-      if (!runtime.references) runtime.state = "unreferenced_shared_service";
+      runtime.references = state.instances.filter((item) => item.machineUuid === job.machineUuid && (item.runtimeId || "onebox-main") === runtime.id && !item.deletedAt).length;
+      if (!runtime.references) runtime.state = runtime.engine === "tsubasa-tun" ? "unreferenced_dedicated_service" : "unreferenced_shared_service";
       runtime.updatedAt = now();
     }
     return;
@@ -1571,6 +1708,7 @@ function ensureInstance(state, job, callbackInstance) {
     if (callbackInstance) {
       existing.tls = callbackInstance.tls || existing.tls;
       existing.credential = callbackInstance.credential;
+      if (callbackInstance.tsubasa) existing.tsubasa = callbackInstance.tsubasa;
       delete existing.credentialCiphertext;
     }
     existing.enabled = job.action === "enable";
@@ -1603,16 +1741,28 @@ function ensureInstance(state, job, callbackInstance) {
     if (mode === "dual") endpoint.hosts = addresses.slice();
   }
   const credential = callbackInstance.credential || null;
+  const runtimeId = job.runtimeId || runtimeIdForProtocol(callbackInstance.protocol);
+  const runtimeEngine = runtimeEngineForProtocol(callbackInstance.protocol);
+  const callbackOptions = callbackInstance.tsubasa ? Object.assign({}, job.options || {}, {
+    endPort: callbackInstance.tsubasa.endPort,
+    transport: callbackInstance.tsubasa.transport,
+    look: callbackInstance.tsubasa.look,
+    sni: callbackInstance.tsubasa.sni || "",
+    tunAddr: callbackInstance.tsubasa.tunAddr,
+    tsubasaVersion: callbackInstance.tsubasa.version,
+    security: callbackInstance.tls && callbackInstance.tls.security || "",
+  }) : job.options || {};
   const record = Object.assign(existing || {}, {
     id: callbackInstance.id,
     machineUuid: job.machineUuid,
     name: job.name || (existing && existing.name) || job.legacyTag || callbackInstance.id,
     tags: Array.isArray(job.tags) ? job.tags : existing && existing.tags || [],
     protocol: callbackInstance.protocol,
-    runtimeId: job.runtimeId || "onebox-main",
-    runtimeEngine: "sing-box",
-    listen: { port: callbackInstance.listen.port, transport: callbackInstance.listen.transport, address: job.listenAddress || "::" },
-    options: job.options || {},
+    runtimeId,
+    runtimeEngine,
+    listen: { port: callbackInstance.listen.port, ...(callbackInstance.protocol === "tsubasa" ? { endPort: Number(callbackInstance.listen.endPort || callbackInstance.listen.port) } : {}), transport: callbackInstance.listen.transport, address: job.listenAddress || "::" },
+    options: callbackOptions,
+    ...(callbackInstance.tsubasa ? { tsubasa: callbackInstance.tsubasa } : {}),
     tls: callbackInstance.tls || {},
     credential,
     resources: callbackInstance.resources,
@@ -1640,7 +1790,7 @@ function ensureInstance(state, job, callbackInstance) {
     if (existing.remoteStatus && existing.remoteStatus.installed === false) delete existing.remoteStatus;
   } else state.instances.push(record);
   state.runtimes = state.runtimes.filter((runtime) => !(runtime.machineUuid === job.machineUuid && runtime.id === record.runtimeId));
-  state.runtimes.push({ machineUuid: job.machineUuid, id: record.runtimeId, engine: "sing-box", state: "shared", updatedAt: now(), references: state.instances.filter((item) => item.machineUuid === job.machineUuid && !item.deletedAt).length });
+  state.runtimes.push({ machineUuid: job.machineUuid, id: record.runtimeId, engine: runtimeEngine, state: record.protocol === "tsubasa" ? "dedicated" : "shared", updatedAt: now(), references: state.instances.filter((item) => item.machineUuid === job.machineUuid && (item.runtimeId || "onebox-main") === record.runtimeId && !item.deletedAt).length });
 }
 
 async function pollPendingJobs() {
@@ -1796,7 +1946,8 @@ async function pollPendingJobs() {
       }
         if (job.action === "instance.status") {
           const instance = state.instances.find((item) => item.id === job.instanceId && item.machineUuid === job.machineUuid);
-          if (!status || !instance || !status.runtime || status.runtime.engine !== "sing-box") {
+          const expectedRuntime = runtimeForProtocol(instance && instance.protocol || job.protocol);
+          if (!status || !instance || !status.runtime || status.runtime.engine !== expectedRuntime.engine || status.runtime.id !== expectedRuntime.id) {
             job.state = "needs_reconcile"; job.updatedAt = now(); job.message = "远端状态结果无法与登记实例匹配。"; changed = true; continue;
           }
           if (status.instance && status.instance.id === job.instanceId) {
@@ -1872,14 +2023,14 @@ function createJob(state, req, action, machine, spec, existingInstance) {
   const instance = existingInstance || {
     id: spec.id || randomId("kns"), machineUuid: machine.uuid, name: safeText(spec.name || machine.name + " " + spec.protocol, 80),
     tags: Array.isArray(spec.tags) ? spec.tags.map((tag) => safeText(tag, 32)).filter(Boolean) : [], protocol: spec.protocol,
-    runtimeId: "onebox-main", listen: { port: spec.port, address: spec.listenAddress, transport: spec.transport }, options: spec.options,
+    runtimeId: runtimeIdForProtocol(spec.protocol), listen: { port: spec.port, ...(Number(spec.endPort || spec.port) !== Number(spec.port) ? { endPort: Number(spec.endPort) } : {}), address: spec.listenAddress, transport: spec.transport }, options: spec.options,
   };
   const idempotencyKey = safeText(spec.idempotencyKey || randomId("idem"), 256);
   const job = {
     id: randomId("job"), action, state: "authorized", machineUuid: machine.uuid, machineName: machine.name,
     instanceId: instance.id, protocol: instance.protocol, listenPort: instance.listen.port, listenAddress: instance.listen.address,
-    listenTransport: instance.listen.transport,
-    runtimeId: instance.runtimeId || "onebox-main", options: instance.options || {}, name: instance.name, tags: instance.tags || [], legacyTag: spec.legacyTag || "",
+    listenTransport: instance.listen.transport, listenEndPort: listenEndPort(instance.listen),
+    runtimeId: instance.runtimeId || runtimeIdForProtocol(instance.protocol), options: instance.options || {}, name: instance.name, tags: instance.tags || [], legacyTag: spec.legacyTag || "",
     endpointOverride: spec.endpointOverride || instance.endpointOverride || null, nat: spec.nat || instance.nat || null,
     idempotencyKey, callbackTokenSalt: tokenRecord.salt, callbackTokenHash: tokenRecord.hash, _callbackToken: token,
     callback: null, taskId: "", createdAt: now(), updatedAt: now(), actor: safeText(((req.context || {}).principal || {}).username || "admin", 80),
@@ -1887,7 +2038,7 @@ function createJob(state, req, action, machine, spec, existingInstance) {
   };
   job.retrySpec = {
     machineUuid: machine.uuid, instanceId: instance.id, protocol: instance.protocol,
-    listenPort: instance.listen.port, listenAddress: instance.listen.address, listenTransport: instance.listen.transport,
+    listenPort: instance.listen.port, listenEndPort: listenEndPort(instance.listen), listenAddress: instance.listen.address, listenTransport: instance.listen.transport,
     options: instance.options || {}, name: instance.name, tags: instance.tags || [], action, legacyTag: spec.legacyTag || "",
     endpointOverride: spec.endpointOverride || instance.endpointOverride || null, nat: spec.nat || instance.nat || null,
   };
@@ -2255,35 +2406,38 @@ async function handleAction(req, res) {
     requireConfirmedDispatch(state, machine.uuid);
     if (machine.online !== true) fail("machine_offline", "探针当前不在线，无法重试。", 409);
     requirePolicy(machine);
-    if (state.jobs.some((job) => job.machineUuid === machine.uuid && job.runtimeId === "onebox-main" && ["authorized", "dispatched", "running", "verifying"].includes(job.state))) fail("runtime_busy", "该探针的共享 OneBox Runtime 仍有未完成任务。", 409);
+    if (activeJobForMachineRuntime(state, machine.uuid)) fail("runtime_busy", "该探针仍有 OneBox 变更任务未完成。", 409);
     const priorSpec = failed.retrySpec;
     const existingInstance = state.instances.find((instance) => instance.id === failed.instanceId && instance.machineUuid === machine.uuid && !instance.deletedAt);
     if (failed.action !== "install" && !existingInstance) fail("instance_not_found", "目标实例已不存在，不能重试原任务。", 409);
     if (failed.action === "install" && existingInstance) fail("instance_exists", "该节点已登记，请先核查远端状态，不会重复安装。", 409);
     const validated = validateProtocolSettings({ protocol: priorSpec.protocol, listenPort: priorSpec.listenPort, listenAddress: priorSpec.listenAddress, options: priorSpec.options });
-    if (portConflicts(state, machine.uuid, validated.port, validated.transport, failed.instanceId, validated.listenAddress)) fail("port_conflict", "原任务端口现已被其他节点占用；请核对机器状态后重新配置。", 409);
+    protocolAllowedOnMachine(state, machine.uuid, validated.protocol, failed.instanceId);
+    if (portConflicts(state, machine.uuid, validated.port, validated.transport, failed.instanceId, validated.listenAddress, validated.options.endPort || validated.port)) fail("port_conflict", "原任务端口现已被其他节点占用；请核对机器状态后重新配置。", 409);
     let retryNat = priorSpec.nat ? deepClone(priorSpec.nat) : null;
     if (retryNat) {
       retryNat.externalPort = validatePort(retryNat.externalPort);
+      const retryExternalEnd = validateExternalRange(retryNat.externalPort, validated.port, validated.options.endPort || validated.port);
       const endpoint = candidateAddress(machine, state, {
         listen: { port: validated.port, address: validated.listenAddress, transport: validated.transport },
         endpointOverride: priorSpec.endpointOverride || null,
         nat: retryNat,
       });
       if (!endpoint) fail("nat_endpoint_missing", "NAT 地址已不可用；请重新配置公网 Endpoint 后再尝试。", 409);
-      if (natMappingConflicts(state, retryNat.externalPort, validated.transport, endpointPublicHosts(endpoint), failed.instanceId)) fail("nat_mapping_conflict", "原 NAT 映射现已与其他节点冲突；请核对公网地址后重新配置。", 409);
+      if (natMappingConflicts(state, retryNat.externalPort, validated.transport, endpointPublicHosts(endpoint), failed.instanceId, retryExternalEnd)) fail("nat_mapping_conflict", "原 NAT 映射现已与其他节点冲突；请核对公网地址后重新配置。", 409);
       retryNat.publicHost = endpoint.host;
       retryNat.publicHosts = endpointPublicHosts(endpoint);
     }
     const spec = {
-      id: failed.instanceId, protocol: validated.protocol, port: validated.port, listenAddress: validated.listenAddress,
+      id: failed.instanceId, protocol: validated.protocol, port: validated.port, endPort: validated.options.endPort || validated.port, listenAddress: validated.listenAddress,
       transport: validated.transport, options: validated.options, name: priorSpec.name, tags: priorSpec.tags, legacyTag: priorSpec.legacyTag || failed.legacyTag || "",
       endpointOverride: priorSpec.endpointOverride, nat: retryNat, idempotencyKey: retryKey,
       requestHash: failed.requestHash, twoFactorCode: body.twoFactorCode,
     };
     const retryInstance = existingInstance ? Object.assign({}, existingInstance, {
       protocol: validated.protocol,
-      listen: { port: validated.port, address: validated.listenAddress, transport: validated.transport },
+      runtimeId: runtimeIdForProtocol(validated.protocol),
+      listen: { port: validated.port, ...(validated.options.endPort && Number(validated.options.endPort) !== Number(validated.port) ? { endPort: Number(validated.options.endPort) } : {}), address: validated.listenAddress, transport: validated.transport },
       options: validated.options, name: priorSpec.name, tags: priorSpec.tags || [],
       endpointOverride: priorSpec.endpointOverride || null, nat: retryNat,
     }) : null;
@@ -2335,19 +2489,21 @@ async function handleAction(req, res) {
           continue;
         }
         requireConfirmedDispatch(state, machineUuid);
-        if (state.jobs.some((job) => job.machineUuid === machineUuid && job.runtimeId === "onebox-main" && ["authorized", "dispatched", "running", "verifying"].includes(job.state))) fail("runtime_busy", "该探针的共享 OneBox Runtime 仍有未完成任务。", 409);
+        if (activeJobForMachineRuntime(state, machineUuid)) fail("runtime_busy", "该探针仍有 OneBox 变更任务未完成。", 409);
         const instanceId = randomId("kns");
-        if (portConflicts(state, machineUuid, validated.port, validated.transport, instanceId, validated.listenAddress)) fail("port_conflict", "该机器已有节点占用相同监听地址、端口和传输类型。", 409);
+        protocolAllowedOnMachine(state, machineUuid, validated.protocol, instanceId);
+        if (portConflicts(state, machineUuid, validated.port, validated.transport, instanceId, validated.listenAddress, validated.options.endPort || validated.port)) fail("port_conflict", "该机器已有节点占用相同监听地址、端口和传输类型。", 409);
         const nat = externalPort ? { externalPort } : null;
         const instanceName = safeText(String(body.name || "").trim() || resolvedNames.get(machineUuid) || await automaticInstanceName(machine, validated.protocol, externalPort || validated.port, validated.options, body.endpointHost), 80);
-        const instance = { id: instanceId, machineUuid, runtimeId: "onebox-main", name: instanceName, tags, protocol: validated.protocol, listen: { port: validated.port, transport: validated.transport, address: validated.listenAddress }, options: validated.options, endpointOverride, nat };
+        const instance = { id: instanceId, machineUuid, runtimeId: runtimeIdForProtocol(validated.protocol), name: instanceName, tags, protocol: validated.protocol, listen: { port: validated.port, ...(validated.protocol === "tsubasa" ? { endPort: Number(validated.options.endPort || validated.port) } : {}), transport: validated.transport, address: validated.listenAddress }, options: validated.options, endpointOverride, nat };
         if (nat) {
+          const externalEnd = validateExternalRange(nat.externalPort, validated.port, validated.options.endPort || validated.port);
           const publicEndpoint = candidateAddress(machine, state, instance);
           if (!publicEndpoint) fail("nat_endpoint_missing", "配置 NAT 外部端口时，必须提供公网 Endpoint 地址或先同步机器地址。", 409);
           nat.publicHost = publicEndpoint.host; nat.publicHosts = endpointPublicHosts(publicEndpoint);
-          if (natMappingConflicts(state, nat.externalPort, validated.transport, endpointPublicHosts(publicEndpoint), instanceId)) fail("nat_mapping_conflict", "公网 IP、外部端口和 TCP/UDP 组合已被另一个 KNS 实例占用。", 409);
+          if (natMappingConflicts(state, nat.externalPort, validated.transport, endpointPublicHosts(publicEndpoint), instanceId, externalEnd)) fail("nat_mapping_conflict", "公网 IP、外部端口和 TCP/UDP 组合已被另一个 KNS 实例占用。", 409);
         }
-        const spec = { id: instanceId, protocol: validated.protocol, port: validated.port, listenAddress: validated.listenAddress, transport: validated.transport, options: validated.options, name: instance.name, tags, endpointOverride, nat, idempotencyKey: key, requestHash, twoFactorCode: body.twoFactorCode };
+        const spec = { id: instanceId, protocol: validated.protocol, port: validated.port, endPort: validated.options.endPort || validated.port, listenAddress: validated.listenAddress, transport: validated.transport, options: validated.options, name: instance.name, tags, endpointOverride, nat, idempotencyKey: key, requestHash, twoFactorCode: body.twoFactorCode };
         const created = createJob(state, req, "install", machine, spec, instance);
         created.job.batchId = batchId;
         audit(state, req, "job.authorized", { jobId: created.job.id, action: "install", machineUuid, instanceId, batchId });
@@ -2421,7 +2577,7 @@ async function handleAction(req, res) {
       if (prior.requestHash !== requestHash) fail("idempotency_conflict", "相同 idempotencyKey 已用于其他扫描请求。", 409);
       return json(res, 200, { ok: !["failed", "cancelled"].includes(prior.state), reused: true, job: safeJob(prior) });
     }
-    const conflict = state.jobs.find((item) => item.machineUuid === machine.uuid && item.runtimeId === "onebox-main" && ["authorized", "dispatched", "running", "verifying"].includes(item.state));
+    const conflict = activeJobForMachineRuntime(state, machine.uuid);
     if (installPreflight && conflict && conflict.installPreflight) return json(res, 200, { ok: true, reused: true, job: safeJob(conflict) });
     if (conflict) fail("runtime_busy", "该探针已有 OneBox 任务进行中，请等待完成后再扫描。", 409);
     const code = checkTwoFactor(body.twoFactorCode);
@@ -2465,6 +2621,10 @@ async function handleAction(req, res) {
     if (!idempotencyKey) fail("idempotency_key_required", "节点导入需要 idempotencyKey。", 400);
     const prior = state.jobs.find((item) => item.machineUuid === machine.uuid && item.action === action && item.idempotencyKey === idempotencyKey);
     const instanceId = prior ? prior.instanceId : legacyExisting ? legacyExisting.id : randomId("legacy");
+    const address = ["::", "0.0.0.0", "127.0.0.1", "::1"].includes(candidate.listen.address) ? candidate.listen.address : "::";
+    const validatedCandidate = validateProtocolSettings({ protocol: candidate.protocol, listenPort: candidate.listen.port, listenAddress: address, options: candidate.options || {} });
+    protocolAllowedOnMachine(state, machine.uuid, validatedCandidate.protocol, instanceId, legacyTag);
+    if (portConflicts(state, machine.uuid, validatedCandidate.port, validatedCandidate.transport, instanceId, validatedCandidate.listenAddress, validatedCandidate.options.endPort || validatedCandidate.port, [legacyTag, "kns-" + instanceId])) fail("port_conflict", "该机器的监听地址、端口和传输类型已被其他实例占用。", 409);
     const endpointOverrideProvided = Object.prototype.hasOwnProperty.call(body, "endpointHost") || Object.prototype.hasOwnProperty.call(body, "endpointPort");
     const endpointOverride = endpointOverrideProvided ? makeEndpointOverride(body.endpointHost, body.endpointPort, !!state.settings.privateSite) : legacyExisting && legacyExisting.endpointOverride || null;
     const externalPortProvided = Object.prototype.hasOwnProperty.call(body, "externalPort");
@@ -2472,26 +2632,26 @@ async function handleAction(req, res) {
     const importEndpoint = candidateAddress(machine, state, { listen: { port: candidate.listen.port }, endpointOverride, nat });
     if (!importEndpoint) fail("endpoint_missing", "请先设置可用公网地址或 DDNS，再导入订阅节点。", 409);
     if (nat) {
+      const externalEnd = validateExternalRange(nat.externalPort, validatedCandidate.port, validatedCandidate.options.endPort || validatedCandidate.port);
       nat.publicHost = importEndpoint.host;
       nat.publicHosts = endpointPublicHosts(importEndpoint);
-      if (natMappingConflicts(state, nat.externalPort, candidate.listen.transport, nat.publicHosts, instanceId)) fail("nat_mapping_conflict", "公网 IP、外部端口和 TCP/UDP 组合已被另一个 KNS 实例占用。", 409);
+      if (natMappingConflicts(state, nat.externalPort, validatedCandidate.transport, nat.publicHosts, instanceId, externalEnd)) fail("nat_mapping_conflict", "公网 IP、外部端口和 TCP/UDP 组合已被另一个 KNS 实例占用。", 409);
     }
-    const requestHash = crypto.createHash("sha256").update(JSON.stringify({ action, machineUuid: machine.uuid, instanceId, legacyTag, protocol: candidate.protocol, port: candidate.listen.port, transport: candidate.listen.transport, endpointOverride, externalPort: nat && nat.externalPort || 0 })).digest("hex");
+    const requestHash = crypto.createHash("sha256").update(JSON.stringify({ action, machineUuid: machine.uuid, instanceId, legacyTag, protocol: validatedCandidate.protocol, port: validatedCandidate.port, transport: validatedCandidate.transport, options: validatedCandidate.options, endpointOverride, externalPort: nat && nat.externalPort || 0 })).digest("hex");
     if (prior) {
       if (prior.requestHash !== requestHash) fail("idempotency_conflict", "相同 idempotencyKey 已用于其他导入请求。", 409);
       return json(res, 200, { ok: !["failed", "cancelled"].includes(prior.state), reused: true, job: safeJob(prior) });
     }
     requireConfirmedDispatch(state, machine.uuid);
-    const conflict = state.jobs.find((item) => item.machineUuid === machine.uuid && item.runtimeId === "onebox-main" && ["authorized", "dispatched", "running", "verifying"].includes(item.state));
+    const conflict = activeJobForMachineRuntime(state, machine.uuid);
     if (conflict) fail("runtime_busy", "该探针已有 OneBox 任务进行中，请等待完成后再导入。", 409);
-    const address = ["::", "0.0.0.0", "127.0.0.1", "::1"].includes(candidate.listen.address) ? candidate.listen.address : "::";
-    const instanceName = String(body.name || "").trim() || await automaticInstanceName(machine, candidate.protocol, importEndpoint.port || candidate.listen.port, candidate.options, importEndpoint.host);
+    const instanceName = String(body.name || "").trim() || await automaticInstanceName(machine, validatedCandidate.protocol, importEndpoint.port || validatedCandidate.port, validatedCandidate.options, importEndpoint.host);
     const spec = {
       id: instanceId, legacyTag, name: safeText(instanceName, 80), tags: Array.isArray(body.tags) ? body.tags.map((tag) => safeText(tag, 32)).filter(Boolean) : legacyExisting && legacyExisting.tags || [],
-      protocol: candidate.protocol, port: candidate.listen.port, listenAddress: address, transport: candidate.listen.transport,
-      options: candidate.options || {}, endpointOverride, nat, idempotencyKey, twoFactorCode: body.twoFactorCode, requestHash,
+      protocol: validatedCandidate.protocol, port: validatedCandidate.port, endPort: validatedCandidate.options.endPort || validatedCandidate.port, listenAddress: validatedCandidate.listenAddress, transport: validatedCandidate.transport,
+      options: validatedCandidate.options, endpointOverride, nat, idempotencyKey, twoFactorCode: body.twoFactorCode, requestHash,
     };
-    const claimInstance = legacyExisting ? Object.assign({}, legacyExisting, { protocol: candidate.protocol, listen: { port: candidate.listen.port, address, transport: candidate.listen.transport }, options: candidate.options || {}, endpointOverride, nat, name: spec.name, tags: spec.tags }) : null;
+    const claimInstance = legacyExisting ? Object.assign({}, legacyExisting, { protocol: validatedCandidate.protocol, runtimeId: runtimeIdForProtocol(validatedCandidate.protocol), listen: { port: validatedCandidate.port, ...(validatedCandidate.protocol === "tsubasa" ? { endPort: Number(validatedCandidate.options.endPort || validatedCandidate.port) } : {}), address: validatedCandidate.listenAddress, transport: validatedCandidate.transport }, options: validatedCandidate.options, endpointOverride, nat, name: spec.name, tags: spec.tags }) : null;
     const { job, params } = createJob(state, req, action, machine, spec, claimInstance);
     job.legacyTag = legacyTag; job.requestHash = requestHash;
     audit(state, req, "instance.legacy_import.authorized", { jobId: job.id, machineUuid: machine.uuid, instanceId: job.instanceId, legacyTag });
@@ -2678,9 +2838,10 @@ async function handleAction(req, res) {
     if (!instance || instance.deletedAt) fail("instance_not_found", "实例不存在。", 404);
     const nextOverride = body.endpointHost != null ? makeEndpointOverride(body.endpointHost, body.endpointPort, !!state.settings.privateSite) : instance.endpointOverride;
     const nextNat = body.externalPort != null ? (body.externalPort ? { externalPort: validatePort(body.externalPort) } : null) : instance.nat;
+    const nextExternalEnd = nextNat ? validateExternalRange(nextNat.externalPort, Number(instance.listen && instance.listen.port || 0), listenEndPort(instance.listen)) : 0;
     const machine = machineByUuid(state, instance.machineUuid);
     const nextEndpoint = candidateAddress(machine, state, Object.assign({}, instance, { endpointOverride: nextOverride, nat: nextNat })) || instance.endpoint;
-    if (nextNat && natMappingConflicts(state, nextNat.externalPort, instance.listen.transport, endpointPublicHosts(nextEndpoint), instance.id)) fail("nat_mapping_conflict", "公网 IP、外部端口和 TCP/UDP 传输组合已被另一个 KNS 实例占用。", 409);
+    if (nextNat && natMappingConflicts(state, nextNat.externalPort, instance.listen.transport, endpointPublicHosts(nextEndpoint), instance.id, nextExternalEnd)) fail("nat_mapping_conflict", "公网 IP、外部端口和 TCP/UDP 传输组合已被另一个 KNS 实例占用。", 409);
     if (body.name != null) instance.name = safeText(body.name, 80);
     if (body.tags != null) instance.tags = Array.isArray(body.tags) ? Array.from(new Set(body.tags.map((tag) => safeText(tag, 32)).filter(Boolean))).slice(0, 30) : [];
     if (body.endpointHost != null) instance.endpointOverride = nextOverride;
@@ -2743,7 +2904,7 @@ async function handleAction(req, res) {
       return json(res, 200, { ok: !["failed", "cancelled"].includes(prior.state), reused: true, job: safeJob(prior) });
     }
     requireConfirmedDispatch(state, machine.uuid);
-    const conflict = state.jobs.find((item) => item.machineUuid === machine.uuid && item.runtimeId === "onebox-main" && ["authorized", "dispatched", "running", "verifying"].includes(item.state));
+    const conflict = activeJobForMachineRuntime(state, machine.uuid);
     if (conflict) fail("runtime_busy", "该探针的共享 OneBox Runtime 仍有未完成任务。", 409);
     const spec = { idempotencyKey, requestHash, version, twoFactorCode: body.twoFactorCode };
     const { job, params } = createRuntimeUpgradeJob(state, req, action, machine, spec);
@@ -2773,24 +2934,34 @@ async function handleAction(req, res) {
     if (actionName === "install" && instance && !instance.deletedAt) fail("instance_exists", "该实例已经登记，请选择重配置、重装或新建实例。", 409);
     if (actionName !== "install" && (!instance || instance.deletedAt)) fail("instance_not_found", "重配置或重装需要选择已登记实例。", 404);
     if (instance && instance.managedBy === "legacy_import") fail("legacy_instance_readonly", "导入的旧版节点仅支持订阅发布设置；如需修改节点配置，请在 OneBox 中操作。", 409);
+    if (actionName !== "reinstall" && actionName !== "install" && validated.protocol !== instance.protocol) fail("protocol_change_unsupported", "重配置时不能更换协议所属 Runtime；请新建节点或重新导入。", 409);
+    const targetProtocol = actionName === "reinstall" ? instance.protocol : validated.protocol;
+    protocolAllowedOnMachine(state, machineUuid, targetProtocol, proposedId);
     const targetPort = actionName === "reinstall" ? instance.listen.port : validated.port;
     const targetTransport = actionName === "reinstall" ? instance.listen.transport : validated.transport;
-    if (portConflicts(state, machineUuid, targetPort, targetTransport, proposedId, actionName === "reinstall" ? instance.listen.address : validated.listenAddress)) fail("port_conflict", "该机器上的监听地址、端口和传输类型与另一实例冲突。", 409);
+    const targetEndPort = actionName === "reinstall" ? listenEndPort(instance.listen) : validated.options.endPort || validated.port;
+    if (portConflicts(state, machineUuid, targetPort, targetTransport, proposedId, actionName === "reinstall" ? instance.listen.address : validated.listenAddress, targetEndPort)) fail("port_conflict", "该机器上的监听地址、端口和传输类型与另一实例冲突。", 409);
     if (actionName === "install") {
       const nat = body.externalPort ? { externalPort: validatePort(body.externalPort) } : null;
       const instanceName = String(body.name || "").trim() || await automaticInstanceName(machine, validated.protocol, body.externalPort || validated.port, validated.options, body.endpointHost);
-      instance = { id: proposedId, machineUuid, runtimeId: "onebox-main", name: safeText(instanceName, 80), tags: Array.isArray(body.tags) ? body.tags.map((tag) => safeText(tag, 32)).filter(Boolean) : [], protocol: validated.protocol, listen: { port: validated.port, transport: validated.transport, address: validated.listenAddress }, options: validated.options, endpointOverride: makeEndpointOverride(body.endpointHost, body.endpointPort, !!state.settings.privateSite), nat };
+      instance = { id: proposedId, machineUuid, runtimeId: runtimeIdForProtocol(validated.protocol), name: safeText(instanceName, 80), tags: Array.isArray(body.tags) ? body.tags.map((tag) => safeText(tag, 32)).filter(Boolean) : [], protocol: validated.protocol, listen: { port: validated.port, ...(validated.protocol === "tsubasa" ? { endPort: Number(validated.options.endPort || validated.port) } : {}), transport: validated.transport, address: validated.listenAddress }, options: validated.options, endpointOverride: makeEndpointOverride(body.endpointHost, body.endpointPort, !!state.settings.privateSite), nat };
       if (instance.nat) {
+        const externalEnd = validateExternalRange(instance.nat.externalPort, validated.port, validated.options.endPort || validated.port);
         const publicEndpoint = candidateAddress(machine, state, instance);
         if (!publicEndpoint) fail("nat_endpoint_missing", "配置 NAT 外部端口时，必须提供公网 Endpoint 地址或先同步机器地址。", 409);
         instance.nat.publicHost = publicEndpoint.host;
         instance.nat.publicHosts = endpointPublicHosts(publicEndpoint);
-        if (natMappingConflicts(state, instance.nat.externalPort, validated.transport, endpointPublicHosts(publicEndpoint), proposedId)) fail("nat_mapping_conflict", "公网 IP、外部端口和 TCP/UDP 传输组合已被另一个 KNS 实例占用。", 409);
+        if (natMappingConflicts(state, instance.nat.externalPort, validated.transport, endpointPublicHosts(publicEndpoint), proposedId, externalEnd)) fail("nat_mapping_conflict", "公网 IP、外部端口和 TCP/UDP 传输组合已被另一个 KNS 实例占用。", 409);
       }
     } else if (actionName === "reconfigure") {
-      instance = Object.assign({}, instance, { protocol: validated.protocol, listen: { port: validated.port, transport: validated.transport, address: validated.listenAddress }, options: validated.options });
+      instance = Object.assign({}, instance, { protocol: validated.protocol, listen: { port: validated.port, ...(validated.protocol === "tsubasa" ? { endPort: Number(validated.options.endPort || validated.port) } : {}), transport: validated.transport, address: validated.listenAddress }, options: validated.options });
+      if (instance.nat) {
+        const reconfigureExternalEnd = validateExternalRange(instance.nat.externalPort, instance.listen.port, listenEndPort(instance.listen));
+        const reconfigureEndpoint = candidateAddress(machine, state, instance) || instance.endpoint;
+        if (natMappingConflicts(state, instance.nat.externalPort, instance.listen.transport, endpointPublicHosts(reconfigureEndpoint), proposedId, reconfigureExternalEnd)) fail("nat_mapping_conflict", "公网 IP、外部端口和 TCP/UDP 传输组合已被另一个 KNS 实例占用。", 409);
+      }
     }
-    spec.id = proposedId; spec.port = actionName === "reinstall" ? instance.listen.port : validated.port; spec.listenAddress = actionName === "reinstall" ? instance.listen.address : validated.listenAddress; spec.transport = actionName === "reinstall" ? instance.listen.transport : validated.transport; spec.protocol = instance.protocol; spec.options = instance.options; spec.name = instance.name; spec.tags = instance.tags;
+    spec.id = proposedId; spec.port = actionName === "reinstall" ? instance.listen.port : validated.port; spec.endPort = actionName === "reinstall" ? listenEndPort(instance.listen) : validated.options.endPort || validated.port; spec.listenAddress = actionName === "reinstall" ? instance.listen.address : validated.listenAddress; spec.transport = actionName === "reinstall" ? instance.listen.transport : validated.transport; spec.protocol = instance.protocol; spec.options = instance.options; spec.name = instance.name; spec.tags = instance.tags;
   } else {
     instance = state.instances.find((item) => item.id === String(body.instanceId || "") && item.machineUuid === machineUuid && !item.deletedAt);
     if (!instance) fail("instance_not_found", "目标实例不存在或不属于该探针。", 404);
@@ -2804,11 +2975,11 @@ async function handleAction(req, res) {
       if (!Number.isFinite(checkedAt) || checkedAt > Date.now() || Date.now() - checkedAt > 5 * 60 * 1000) fail("uninstall_preview_stale", "卸载预览已过期；请重新检查机器上的实际配置。", 409);
       if (String(body.previewVersion || "") !== preview.version) fail("uninstall_preview_changed", "卸载预览版本已变化；请重新检查并确认最新资源影响。", 409);
     }
-    spec.id = instance.id; spec.protocol = instance.protocol; spec.port = instance.listen.port; spec.listenAddress = instance.listen.address; spec.transport = instance.listen.transport; spec.options = instance.options; spec.name = instance.name; spec.tags = instance.tags;
+    spec.id = instance.id; spec.protocol = instance.protocol; spec.port = instance.listen.port; spec.endPort = listenEndPort(instance.listen); spec.listenAddress = instance.listen.address; spec.transport = instance.listen.transport; spec.options = instance.options; spec.name = instance.name; spec.tags = instance.tags;
   }
   if (["enable", "disable"].includes(actionName)) {
     // These operations are translated into the OneBox adapter contract below.
-    spec.protocol = instance.protocol; spec.id = instance.id; spec.port = instance.listen.port; spec.listenAddress = instance.listen.address; spec.transport = instance.listen.transport; spec.options = instance.options; spec.name = instance.name; spec.tags = instance.tags;
+    spec.protocol = instance.protocol; spec.id = instance.id; spec.port = instance.listen.port; spec.endPort = listenEndPort(instance.listen); spec.listenAddress = instance.listen.address; spec.transport = instance.listen.transport; spec.options = instance.options; spec.name = instance.name; spec.tags = instance.tags;
   }
   const requestHashData = {
     action: actionName, machineUuid, instanceId: body.instanceId || "", protocol: spec.protocol || "", port: spec.port || 0,
@@ -2824,7 +2995,7 @@ async function handleAction(req, res) {
   requireConfirmedDispatch(state, machineUuid);
   spec.idempotencyKey = suppliedIdempotencyKey;
   spec.requestHash = requestHash;
-  const conflictingJob = state.jobs.find((item) => item.machineUuid === machineUuid && item.runtimeId === "onebox-main" && ["authorized", "dispatched", "running", "verifying"].includes(item.state));
+  const conflictingJob = activeJobForMachineRuntime(state, machineUuid);
   if (conflictingJob) fail("runtime_busy", "该机器的共享 OneBox Runtime 仍有未完成配置任务。", 409);
   const { job, instance: jobInstance, params } = createJob(state, req, actionName, machine, spec, instance);
   audit(state, req, "job.authorized", { jobId: job.id, action: actionName, machineUuid, instanceId: job.instanceId, uninstallPreviewVersion: actionName === "uninstall" ? String(body.previewVersion || "") : undefined });
@@ -3226,7 +3397,7 @@ async function refreshEndpoints() {
           endpoint.resolvedAddresses = resolved;
           if (machine.policy.addressMode === "dual") endpoint.hosts = resolved.slice();
         }
-        if (instance.nat && natMappingConflicts(state, instance.nat.externalPort, (instance.listen || {}).transport, endpointPublicHosts(endpoint), instance.id)) {
+        if (instance.nat && natMappingConflicts(state, instance.nat.externalPort, (instance.listen || {}).transport, endpointPublicHosts(endpoint), instance.id, externalRangeEnd(instance.nat.externalPort, Number(instance.listen && instance.listen.port || 0), listenEndPort(instance.listen)))) {
           if (markNatMappingConflict(state, instance, endpoint)) changed = true;
           continue;
         }
@@ -3284,7 +3455,7 @@ async function refreshEndpoints() {
       });
       result.fingerprint = endpointConfigFingerprint(machine, instance, currentCandidate);
       if (endpointConfigFingerprint(machine, instance, currentCandidate) !== result.fingerprint) continue;
-      if (instance.nat && natMappingConflicts(state, instance.nat.externalPort, (instance.listen || {}).transport, endpointPublicHosts(currentCandidate), instance.id)) {
+      if (instance.nat && natMappingConflicts(state, instance.nat.externalPort, (instance.listen || {}).transport, endpointPublicHosts(currentCandidate), instance.id, externalRangeEnd(instance.nat.externalPort, Number(instance.listen && instance.listen.port || 0), listenEndPort(instance.listen)))) {
         if (markNatMappingConflict(state, instance, currentCandidate)) changed = true;
         continue;
       }

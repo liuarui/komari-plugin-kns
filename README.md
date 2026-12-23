@@ -7,7 +7,7 @@ Komari KNS 是 Komari 的节点管理与订阅插件。你可以在一个页面�
 <a href="https://github.com/liuarui/komari-plugin-kns/releases"><img alt="最新 Release" src="https://img.shields.io/github/v/release/liuarui/komari-plugin-kns?display_name=tag&sort=semver&style=flat-square"></a>
 <a href="docs/compatibility-matrix.md"><img alt="Komari manifest 最低版本 1.4.3" src="https://img.shields.io/badge/Komari-manifest%20%3E%3D1.4.3-16a085?style=flat-square"></a>
 <a href="LICENSE"><img alt="AGPL 3.0 only" src="https://img.shields.io/badge/License-AGPL--3.0--only-f39c12?style=flat-square&logo=gnu&logoColor=white"></a>
-<a href="https://github.com/liuarui/onebox"><img alt="OneBox Adapter 1.8.0" src="https://img.shields.io/badge/OneBox%20Adapter-1.8.0-6f42c1?style=flat-square&logo=linux&logoColor=white"></a>
+<a href="https://github.com/liuarui/onebox"><img alt="OneBox Adapter 1.9.0" src="https://img.shields.io/badge/OneBox%20Adapter-1.9.0-6f42c1?style=flat-square&logo=linux&logoColor=white"></a>
 
 [🖥️ 工作台](#workbench) · [🚀 安装](#install-node) · [🔄 接管](#claim-node) · [📋 任务](#task-status) · [🔗 订阅](#subscriptions) · [🛡️ 安全](#security)
 
@@ -26,6 +26,7 @@ flowchart LR
   B --> C[Komari Agent]
   C --> D[OneBox CLI]
   D --> E[共享 sing-box Runtime]
+  D -. Tsubasa .-> T[独立 tsubasa-tun Runtime]
   B --> F[订阅端点]
   F -. 可选 .-> G[外部 SubConverter]
 ```
@@ -50,7 +51,7 @@ flowchart LR
 
 在机器页面选择一台或多台在线机器，勾选后自动只读核查机器和旧任务；等待期间可以先选择协议、监听端口和连接入口。核查通过后，检查公网地址、NAT 外部端口和协议映射并确认提交。端口分配同时避开 KNS 已登记节点和最近扫描到的 OneBox 入站，包括尚未接管的节点。
 
-远程安装授权默认开启；KNS 不会在你确认前自行部署。确认安装节点时，如果目标机是全新环境，KNS 会先安装所需依赖、sing-box 和初始配置，再继续安装所选节点。已有配置会先检查；配置路径异常或缺少必要结构时会停止，不会用空白配置覆盖已有文件。NAT 外部端口只用于生成订阅；还需要在路由器或云网络中配置公网端口到机器监听端口的转发。KNS 不会修改云安全组、路由器、DNS 或外部转发。
+远程安装授权默认开启；KNS 不会在你确认前自行部署。确认安装节点时，如果目标机是全新环境，KNS 会先安装所需依赖、sing-box 和初始配置，再继续安装所选节点。已有配置会先检查；配置路径异常或缺少必要结构时会停止，不会用空白配置覆盖已有文件。Hysteria2、TUIC、AnyTLS、Trojan、VMess 与 Tsubasa 的 TLS/QUIC 域名（SNI）可以留空，由 OneBox 在远端按出口地区自动优选，并把最终域名写回节点；Tsubasa 会拒绝 `cloudflare.com` 及其子域名。NAT 外部端口只用于生成订阅；还需要在路由器或云网络中配置公网端口到机器监听端口的转发。KNS 不会修改云安全组、路由器、DNS 或外部转发。
 
 <img alt="选择协议、监听端口和连接入口示意" src="docs/images/install-wizard.svg" width="100%">
 
@@ -59,7 +60,7 @@ flowchart LR
 
 在机器卡片上扫描已有节点。对受支持的旧节点选择“接管”，KNS 会保留节点协议、端口、凭据和 TLS 设置，将入站 tag 迁移为 KNS 管理的 tag，并登记实例清单。接管前会显示确认说明；操作会重载共享 sing-box 服务，同机其他节点可能短暂重连。配置校验、服务重载或回调失败时，OneBox 会尝试恢复原配置。
 
-接管完成后可以在 KNS 中重配置、启停、重装、核查和卸载节点。多用户节点、不完整配置和不受支持的入站会显示原因，不会被自动改写。
+接管完成后可以在 KNS 中重配置、启停、重装、核查和卸载节点。Tsubasa 由独立的 `tsubasa-tun` Runtime 管理，每台机器最多一个；其监听范围需保持连续且最多 64 个端口。多用户节点、不完整配置和不受支持的入站会显示原因，不会被自动改写。
 
 <a id="task-status"></a>
 ## 📋 任务状态
@@ -73,7 +74,7 @@ flowchart LR
 <a id="subscriptions"></a>
 ## 🔗 订阅链接
 
-创建订阅档案后，可以设置包含或排除的机器、协议和节点标签，决定是否过滤不健康节点，并选择输出格式。KNS 内置生成 URI、Mihomo YAML、sing-box JSON、Loon、Surge / Surfboard、Quantumult / Quantumult X、Stash、Mellow、Shadowrocket、V2RayN / V2RayNG、Shadowsocks、SSD 等常用订阅；其中部分客户端格式使用 Base64 URI 列表或 Mihomo YAML。无需外部 SubConverter 也能生成内置格式。新建或接管节点的默认名称为“旗帜国家-机器名-协议-端口”，例如 `🇭🇰香港-hytron hk-VLESS Reality-443`；手动命名和升级前已登记的节点保留现有名称。
+创建订阅档案后，可以设置包含或排除的机器、协议和节点标签，决定是否过滤不健康节点，并选择输出格式。KNS 内置生成 URI、Mihomo YAML、sing-box JSON、Loon、Surge / Surfboard、Quantumult / Quantumult X、Stash、Mellow、Shadowrocket、V2RayN / V2RayNG、Shadowsocks、SSD 等常用订阅；其中部分客户端格式使用 Base64 URI 列表或 Mihomo YAML。Tsubasa 可输出原始 `tsubasa://` 或 yamabiko 专属格式；Mihomo、sing-box、Loon、Surge 等不能表示 Tsubasa 的原生格式会跳过它并保留统计。无需外部 SubConverter 也能生成内置格式。新建或接管节点的默认名称为“旗帜国家-机器名-协议-端口”，例如 `🇭🇰香港-hytron hk-VLESS Reality-443`；手动命名和升级前已登记的节点保留现有名称。
 
 外部 SubConverter 仍可作为额外 target 使用；Clash 的默认、ACL4SSR 轻量和 ACL4SSR 完整规则模板由当前配置的 SubConverter 服务提供。
 
@@ -89,14 +90,16 @@ flowchart LR
 安装向导的协议卡片提供高级参数，按协议显示：
 
 - 通用：ALPN、跳过证书校验
+- TLS 域名（SNI）：Hysteria2、TUIC、AnyTLS、Trojan、VMess 可留空自动优选，也可手动覆盖
 - VLESS Reality：可选 SNI、flow、客户端指纹、SpiderX、Reality 握手域名/端口
 - Hysteria2：上行/下行 Mbps、obfs、obfs 密码
 - VMess：alterId、加密方式
 - TUIC：拥塞控制、UDP Relay 模式
 - Trojan / AnyTLS：ALPN、跳过证书校验
 - Shadowsocks：加密方法
+- Tsubasa：伪装模式 `look`、传输方式、TUN 地址、版本、连续端口范围；默认 `quic` 自动优选域名并拒绝 Cloudflare
 
-高级参数区会显示当前非默认配置摘要，并提供“恢复默认”。OneBox 适配器会校验参数类型和范围，未知参数会被拒绝。当前固定的 OneBox 适配器版本为 `1.8.0`，管理脚本锁定 OneBox `v1.0.11`。
+高级参数区会显示当前非默认配置摘要，并提供“恢复默认”。OneBox 适配器会校验参数类型和范围，未知参数会被拒绝。当前固定的 OneBox 适配器版本为 `1.9.0`，管理脚本锁定 OneBox `v1.0.16`。
 
 <a id="security"></a>
 ## 🛡️ 数据与安全
@@ -110,6 +113,7 @@ KNS 的 state 和订阅快照以明文保存节点凭据、订阅 token 和派�
 - 目标机器启用了 Komari Agent 远程控制，Agent 以 root 运行。
 - KNS 回调地址必须是探针可访问的 HTTPS 地址。
 - OneBox 管理需要受支持的 Linux、systemd 或 OpenRC，以及 `jq`、`curl` 或 `wget` 等依赖。
+- Tsubasa 需要 Linux TUN、`CAP_NET_ADMIN`、`CAP_NET_RAW` 与转发/NAT 权限；Alpine OpenRC 和具备相应能力的 LXC 可用，不额外增加 KNS 常驻进程。
 
 <a id="project"></a>
 ## 📦 项目与许可

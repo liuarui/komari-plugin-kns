@@ -5,11 +5,11 @@
   },
   "short": "onebox-bridge",
   "description": {
-    "zh_CN": "以机器为中心管理 OneBox 代理节点，通过三步向导安装协议，并发布受令牌保护的 Mihomo、sing-box 与多客户端订阅。",
-    "en": "Manage OneBox proxy nodes by machine, install protocols with a three-step wizard, and publish token-protected Mihomo, sing-box, and converted subscriptions."
+    "zh_CN": "以机器为中心管理 OneBox 代理节点（含 Tsubasa），通过三步向导安装协议、自动优选 TLS/QUIC 域名，并发布受令牌保护的 Mihomo、sing-box 与多客户端订阅。",
+    "en": "Manage OneBox proxy nodes including Tsubasa by machine, install protocols with a three-step wizard, automatically select TLS/QUIC domains, and publish token-protected Mihomo, sing-box, and multi-client subscriptions."
   },
   "author": "ajax",
-  "version": "1.3.5",
+  "version": "1.4.0",
   "komari": ">=1.4.3",
   "entry": "script.js",
   "permissions": {

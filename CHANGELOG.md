@@ -2,6 +2,15 @@
 
 This file records public releases. Private development history before the first public release is intentionally not included.
 
+## [1.4.0] - 2026-12-23
+
+- Pin OneBox `v1.0.16` (`90d8509c46c39fc2f41873b935d34f967c8103915eaa883226defbb813431c53`) and adapter `1.9.0`.
+- Add Tsubasa management through the independent `tsubasa-tun` runtime (`onebox-tsubasa`): installation, read-only discovery, takeover, reconfigure, reinstall, enable/disable, status verification, uninstall preview and rollback.
+- Validate Tsubasa listener ranges, NAT range overlap/overflow, transport, look mode, TUN CIDR, version and callback metadata; allow one Tsubasa instance per machine and expose Tsubasa metadata without credentials during discovery.
+- Add native `tsubasa://` and dedicated yamabiko subscription output. URI-based formats include Tsubasa; Mihomo, sing-box, Loon, Surge and other formats that cannot represent it skip the node and keep accurate success/skipped counts.
+- Allow Hysteria2, TUIC, AnyTLS, Trojan and VMess SNI to be omitted in KNS. OneBox selects the TLS SNI with its bounded preference scan at deployment time and returns the selected domain in the callback. Tsubasa QUIC uses the same scan and rejects `cloudflare.com` and its subdomains.
+- Add Tsubasa install/edit controls with sensible defaults and update installation, protocol-filter, legacy-takeover and subscription UI for automatic TLS SNI and Tsubasa port ranges.
+
 ## [1.3.5] - 2026-11-20
 
 - Automatically run an installation preflight when an authorized online machine is selected; preserve protocol settings while the read-only check runs.

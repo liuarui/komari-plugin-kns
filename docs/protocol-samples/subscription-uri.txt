@@ -5,3 +5,4 @@ ss://YWVzLTEyOC1nY206ZGVtby1wYXNzd29yZC1vbmx5@node.example.com:446#sample-shadow
 hysteria2://demo-password-only@node.example.com:447?alpn=h3&insecure=0&sni=www.example.com#sample-hysteria2
 tuic://123e4567-e89b-42d3-a456-426614174000:demo-password-only@node.example.com:448?alpn=h3&sni=www.example.com#sample-tuic
 anytls://demo-password-only@node.example.com:449?alpn=h2%2Chttp%2F1.1&security=tls&sni=www.example.com&type=tcp#sample-anytls
+tsubasa://demo-tsubasa-pass@node.example.com:15300?ip=10.9.0.0%2F24&look=quic&sni=www.example.com&transport=faketcp-auto#sample-tsubasa

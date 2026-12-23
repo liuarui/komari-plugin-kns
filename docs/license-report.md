@@ -12,6 +12,7 @@
 | 项目/服务 | 使用方式 | 许可证/核验 |
 | --- | --- | --- |
 | OneBox | 目标探针安装器源码仓库；KNS 调用其固定版本 | 仓库根 `LICENSE` 声明 MIT。KNS 不复制其完整源文件进插件 ZIP |
+| Tsubasa / yamabiko | OneBox 在目标探针下载或运行对应的独立 Tsubasa 服务，客户端由用户自行安装 | 上游采用 PolyForm Noncommercial License 1.0.0，不等同于 KNS 的 AGPL-3.0-only；未随 KNS ZIP 分发，启用前需自行确认用途与许可 |
 | Komari | 插件运行宿主与 Agent RPC | 作为外部宿主；以所部署 Komari 仓库/发行物的许可证为准 |
 | SubConverter-Extended | 用户已有订阅转换服务；通过 HTTP URL 外部调用 | 访问页面声明 GPL-3.0；未核实运行二进制的 commit/build，也未随包分发 |
 | Mihomo、sing-box | 订阅输出格式和远端 OneBox Runtime | 客户端/Runtime 外部组件；未随 KNS ZIP 分发 |
